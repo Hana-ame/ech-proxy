@@ -30,6 +30,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -122,6 +123,30 @@ func newDispatcher() doFunc {
 			family = ipMode[0]
 		}
 		resolved := resolveMode(ctx, host, mode, family)
-		return cloudflare_ech.RoundTrip(req, resolved, family)
+		resp, err := cloudflare_ech.RoundTrip(req, resolved, family)
+		if err == nil {
+			return resp, nil
+		}
+
+		// GitHub has no ECH-capable path (its hosts are not on Cloudflare) and
+		// raw.githubusercontent.com is frequently reset at the TCP layer, so it
+		// gets one dedicated retry through the prefix mirrors. Everything else
+		// reports its error unchanged. See libech/github.go for the measurements
+		// behind the mirror list.
+		if !isGitHubHost(host) || !shouldFallbackToMirror(err) || req == nil || req.URL == nil {
+			return nil, err
+		}
+		// The failed attempt may have consumed the body; the mirror needs its own
+		// copy, which fetchViaMirrors rebuilds via req.GetBody.
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		fallbackResp, fallbackErr := fetchViaMirrors(ctx, req.URL, req, family)
+		if fallbackErr != nil {
+			// Report both layers: the direct error explains why the fallback ran,
+			// and the mirror error explains why it did not help.
+			return nil, errors.Join(err, fallbackErr)
+		}
+		return fallbackResp, nil
 	}
 }

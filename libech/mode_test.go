@@ -14,11 +14,22 @@ import (
 //
 //   - ehgt.org (62.112.8.152, 185.132.132.76/79) has its own authoritative NS
 //     and answers a fake-SNI handshake with a certificate for CN=ehgt.org.
-//   - raw.githubusercontent.com (185.199.108-111.133) is likewise non-CF.
+//   - raw.githubusercontent.com (185.199.108-111.133) and github.com
+//     (140.82.121.3) are likewise non-CF.
 //
 // Blind ECH on a Cloudflare zone works even without an ech= SvcParam, which is
 // why e-hentai.org (no ech= key, but 172.66.132.196/172.66.140.62) must still
 // route to "ech".
+//
+// The failure directions were also measured end to end with `ech-proxy probe`
+// on 2026-11-29, and they are not symmetric — every host below answers 200 on
+// its adaptive channel, and the ECH attempt on a non-CF host fails at the TLS
+// layer rather than silently falling back:
+//
+//	e-hentai.org              ech 200 (30 B api / 64 KiB page), sni+fragment RST
+//	ehgt.org                  sno/auto 200 (1150 B favicon), ech tls: handshake failure
+//	github.com                sni/auto 200 (64 KiB),           ech tls: handshake failure
+//	raw.githubusercontent.com fragment/sni/auto 200 (40 B),    ech tls: handshake failure
 func TestModeForIPs(t *testing.T) {
 	cases := []struct {
 		name string
@@ -30,6 +41,7 @@ func TestModeForIPs(t *testing.T) {
 		{"cloudflare-shell-domain", []string{"104.18.10.118", "104.18.11.118"}, ModeECH},
 		{"noncf-ehgt", []string{"62.112.8.152", "185.132.132.76"}, ModeAuto},
 		{"noncf-github-raw", []string{"185.199.108.133", "185.199.111.133"}, ModeAuto},
+		{"noncf-github-web", []string{"140.82.121.3"}, ModeAuto},
 		{"empty", nil, ModeAuto},
 		{"unparseable", []string{"not-an-ip"}, ModeAuto},
 		{"mixed-cf-wins", []string{"62.112.8.152", "172.66.132.196"}, ModeECH},

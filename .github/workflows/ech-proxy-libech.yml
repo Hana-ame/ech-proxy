@@ -1,0 +1,61 @@
+name: Generic libech C-Shared Library
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "libech/**"
+      - "echproxy/ech/**"
+      - "echproxy/netdial/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/ech-proxy-libech.yml"
+  pull_request:
+    paths:
+      - "libech/**"
+      - "echproxy/ech/**"
+      - "echproxy/netdial/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/ech-proxy-libech.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  libech-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run libech unit and contract tests
+        run: go test ./libech/... -race -v
+
+      - name: Build generic libech.so (Linux amd64)
+        run: CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o libech.so ./libech/
+
+      - name: Verify exported C symbols
+        run: |
+          missing=0
+          for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                      ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                      ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+            if nm -D libech.so | grep -q " ${sym}$"; then
+              echo "ok      ${sym}"
+            else
+              echo "MISSING ${sym}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::libech.so missing required exported symbols"
+            exit 1
+          fi

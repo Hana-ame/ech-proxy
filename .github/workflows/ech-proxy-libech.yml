@@ -1,0 +1,150 @@
+name: Generic libech C-Shared Library
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "libech/**"
+      - "echproxy/ech/**"
+      - "echproxy/netdial/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/ech-proxy-libech.yml"
+  pull_request:
+    paths:
+      - "libech/**"
+      - "echproxy/ech/**"
+      - "echproxy/netdial/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/ech-proxy-libech.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  libech-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run libech unit and contract tests
+        run: go test ./libech/... -race -v
+
+      - name: Build generic libech.so (Linux amd64)
+        run: CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o libech.so ./libech/
+
+      - name: Verify exported C symbols
+        run: |
+          missing=0
+          for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                      ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                      ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+            if nm -D libech.so | grep -q " ${sym}$"; then
+              echo "ok      ${sym}"
+            else
+              echo "MISSING ${sym}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::libech.so missing required exported symbols"
+            exit 1
+          fi
+
+  # Build the exact artifacts the Android consumers download. The release job
+  # already does this on tag push, but a tag push is far too late to discover a
+  # broken NDK/GOARCH combination, and the release workflow's APK job (which is
+  # what actually ships) is skipped for pre-release tags anyway.
+  libech-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        run: |
+          NDK_VERSION="r27"
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /tmp/
+          echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build libech.so for all shipped Android ABIs
+        run: |
+          set -euo pipefail
+          mkdir -p dist-libech
+          # arm64-v8a is the primary ABI and provides the shared header.
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o dist-libech/libech-android-arm64-v8a.so ./libech/
+          cp dist-libech/libech-android-arm64-v8a.h dist-libech/libech.h
+          rm -f dist-libech/libech-android-arm64-v8a.h
+
+          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC=armv7a-linux-androideabi21-clang \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o dist-libech/libech-android-armeabi-v7a.so ./libech/
+
+          CGO_ENABLED=1 GOOS=android GOARCH=amd64 CC=x86_64-linux-android21-clang \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o dist-libech/libech-android-x86_64.so ./libech/
+          rm -f dist-libech/libech-android-armeabi-v7a.h dist-libech/libech-android-x86_64.h
+
+          ls -lh dist-libech/
+          # Fail loudly here rather than at APK install time on a device.
+          for f in dist-libech/libech-android-arm64-v8a.so \
+                   dist-libech/libech-android-armeabi-v7a.so \
+                   dist-libech/libech-android-x86_64.so \
+                   dist-libech/libech.h; do
+            test -s "$f" || { echo "::error::missing or empty artifact: $f"; exit 1; }
+          done
+
+      - name: Verify Android .so architecture and exported symbols
+        # A c-shared Go library that built for the wrong GOARCH still "works" as a
+        # file; only the ELF header and the dynamic symbol table reveal it.
+        run: |
+          set -euo pipefail
+          check() {
+            so="$1"; expect="$2"
+            got=$(readelf -h "$so" | awk -F: '/Machine:/{gsub(/^ +/,"",$2); print $2}')
+            case "$expect" in
+              arm64-v8a)   want="AArch64" ;;
+              armeabi-v7a) want="ARM" ;;
+              x86_64)      want="Advanced Micro Devices X86-64" ;;
+            esac
+            if [ "$got" != "$want" ]; then
+              echo "::error::$so is $got, expected $want"
+              exit 1
+            fi
+            echo "ok  $so ($got)"
+            for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                       ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                       ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+              if ! nm -D "$so" 2>/dev/null | grep -q " ${sym}$"; then
+                echo "::error::$so missing exported symbol $sym"
+                exit 1
+              fi
+            done
+            echo "ok  $so exports all required symbols"
+          }
+          check dist-libech/libech-android-arm64-v8a.so arm64-v8a
+          check dist-libech/libech-android-armeabi-v7a.so armeabi-v7a
+          check dist-libech/libech-android-x86_64.so x86_64
+
+      - name: Upload libech Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libech-android
+          path: dist-libech/*

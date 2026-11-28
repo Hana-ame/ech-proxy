@@ -12,11 +12,58 @@ on:
 
 jobs:
   # NOTE: desktop binaries + checksums + ech-proxy.443.exe are published solely by
-  # goreleaser.yml (GoReleaser). release.yml previously also built/uploaded desktop
-  # binaries (ech-proxy-{linux,windows}-{amd64,aarch64,386}), which collided with
-  # GoReleaser's same-named uploads on the same release (422 already_exists, flaky
-  # by timing). release.yml now owns only the Android APKs + the release notes body,
-  # restoring the documented design (see goreleaser.yml header) of non-overlapping assets.
+  # goreleaser.yml (GoReleaser). release.yml owns the Android APKs, the generic
+  # function-based libech shared libraries, and the release notes body.
+
+  # Generic function-based ECH shared libraries (Android ABIs + C header)
+  build-libech-android:
+    if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        run: |
+          NDK_VERSION="r27"
+          curl -L -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /tmp/
+          echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run libech tests
+        run: go test ./libech/... -race -v
+
+      - name: Build generic libech.so for Android ABIs (arm64-v8a, armeabi-v7a, x86_64)
+        run: |
+          mkdir -p dist-libech
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o dist-libech/libech-android-arm64-v8a.so ./libech/
+          cp dist-libech/libech-android-arm64-v8a.h dist-libech/libech.h
+          rm -f dist-libech/libech-android-arm64-v8a.h
+
+          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC=armv7a-linux-androideabi21-clang \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o dist-libech/libech-android-armeabi-v7a.so ./libech/
+          rm -f dist-libech/libech-android-armeabi-v7a.h
+
+          CGO_ENABLED=1 GOOS=android GOARCH=amd64 CC=x86_64-linux-android21-clang \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o dist-libech/libech-android-x86_64.so ./libech/
+          rm -f dist-libech/libech-android-x86_64.h
+
+          ls -lh dist-libech/
+
+      - name: Upload libech Android shared libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: libech-android
+          path: dist-libech/*
 
   # Android APK build (Go c-shared + JNI wrapper + Java App)
   build-android:
@@ -123,7 +170,7 @@ jobs:
 
   release:
     if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
-    needs: [build-android]
+    needs: [build-android, build-libech-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -141,6 +188,12 @@ jobs:
           {
             echo "## Executable Features"
             cat RELEASE.md 2>/dev/null || true
+            echo "## Generic ECH Shared Libraries (libech)"
+            echo "Function-based C-shared libraries (no local server required) for Android JNI / FFI consumers:"
+            echo '- `libech-android-arm64-v8a.so`'
+            echo '- `libech-android-armeabi-v7a.so`'
+            echo '- `libech-android-x86_64.so`'
+            echo '- `libech.h`'
             echo "## Android APKs"
             echo "Two versions of the Android APK are provided in this release:"
             echo '- **Standard (`ech-proxy-android-<version>.apk`)**: Background-safe with Foreground Service & WakeLock (exempt from Android 11+ Cached Apps Freezer and Doze mode).'

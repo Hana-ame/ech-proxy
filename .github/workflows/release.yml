@@ -41,6 +41,11 @@ jobs:
       - name: Build generic libech.so for Android ABIs (arm64-v8a, armeabi-v7a, x86_64)
         run: |
           mkdir -p dist-libech
+          # 16 KB page alignment is mandatory for targetSdk >= 35 on arm64/x86_64:
+          # Android refuses to load a native library whose PT_LOAD segments are
+          # aligned to 4 KB. Go's c-shared link does not inherit NDK r27's default,
+          # so it must be set explicitly here.
+          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
           CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
             go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
             -o dist-libech/libech-android-arm64-v8a.so ./libech/

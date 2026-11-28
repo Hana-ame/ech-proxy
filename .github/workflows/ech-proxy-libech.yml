@@ -154,17 +154,23 @@ jobs:
         # real ELF program headers instead of trusting the flag above.
         run: |
           set -euo pipefail
+          # EVERY PT_LOAD segment must be >= 16 KB, not just the largest one.
+          # Taking the max would pass a library whose text segment is 16 KB but
+          # whose data segment is still 4 KB -- the loader rejects those.
           for so in dist-libech/libech-android-arm64-v8a.so dist-libech/libech-android-x86_64.so; do
-            max_align=$(readelf -lW "$so" | awk '/^  LOAD/{print $NF}' | sed 's/0x//' | sort -u | sort -rn | head -1)
-            if [ -z "$max_align" ]; then
+            segs=$(readelf -lW "$so" | awk '/^  LOAD/{print $NF}')
+            if [ -z "$segs" ]; then
               echo "::error::could not read PT_LOAD alignment from $so"
               exit 1
             fi
-            if [ "$((16#$max_align))" -lt 16384 ]; then
-              echo "::error::$so PT_LOAD alignment is 0x$max_align, need >= 0x4000 (16 KB)"
-              exit 1
-            fi
-            echo "ok  $so PT_LOAD align=0x$max_align"
+            for align in $segs; do
+              dec=$((align))
+              if [ "$dec" -lt 16384 ]; then
+                echo "::error::$so has PT_LOAD align=$align (< 0x4000); all segments must be 16 KB"
+                exit 1
+              fi
+            done
+            echo "ok  $so all PT_LOAD segments: $(echo $segs | tr '\n' ' ')"
           done
 
       - name: Upload libech Android artifacts

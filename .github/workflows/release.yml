@@ -45,7 +45,11 @@ jobs:
           # Android refuses to load a native library whose PT_LOAD segments are
           # aligned to 4 KB. Go's c-shared link does not inherit NDK r27's default,
           # so it must be set explicitly here.
-          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
+          #
+          # The output file is renamed to libech.so by the consumer's workflow, so
+          # pin DT_SONAME to that name: without it, dlopen("libech.so") can miss
+          # the already-loaded library on devices that key on soname.
+          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libech.so"
           CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
             go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
             -o dist-libech/libech-android-arm64-v8a.so ./libech/
@@ -63,6 +67,40 @@ jobs:
           rm -f dist-libech/libech-android-x86_64.h
 
           ls -lh dist-libech/
+
+      - name: Verify libech Android artifacts before release
+        # The release job publishes whatever was built; assert the two properties
+        # whose absence only shows up as a crash on a real device.
+        run: |
+          set -euo pipefail
+          for so in dist-libech/libech-android-arm64-v8a.so dist-libech/libech-android-x86_64.so; do
+            segs=$(readelf -lW "$so" | awk '/^  LOAD/{print $NF}')
+            if [ -z "$segs" ]; then
+              echo "::error::could not read PT_LOAD alignment from $so"
+              exit 1
+            fi
+            for align in $segs; do
+              if [ "$((align))" -lt 16384 ]; then
+                echo "::error::$so has PT_LOAD align=$align (< 0x4000); all segments must be 16 KB"
+                exit 1
+              fi
+            done
+            soname=$(readelf -d "$so" | awk -F'[][]' '/SONAME/{print $2}')
+            if [ "$soname" != "libech.so" ]; then
+              echo "::error::$so DT_SONAME is '$soname', want 'libech.so'"
+              exit 1
+            fi
+            echo "ok  $so segments=[$(echo $segs | tr '\n' ' ')] soname=$soname"
+          done
+          for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                     ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                     ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+            if ! nm -D dist-libech/libech-android-arm64-v8a.so | grep -q " ${sym}$"; then
+              echo "::error::missing exported symbol $sym"
+              exit 1
+            fi
+          done
+          echo "all libech release checks passed"
 
       - name: Upload libech Android shared libraries
         uses: actions/upload-artifact@v4

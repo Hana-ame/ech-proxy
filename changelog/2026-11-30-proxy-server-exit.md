@@ -4,6 +4,22 @@
 >
 > **关联需求**：再加一个出口，必须在 console 用 flag 开启（`flag = proxy-server`），效果与 api-pack 的 `proxy_host` 那个功能一致；全部通过 fragment/sni/ech 这一套转发；`proxy-server=127.0.0.1:8080` 这样，设置了就开、没设置就不开；listen addr 就是设置的这个。
 
+## 〇、 对照 api-pack 参考实现做的改进（同日第二轮）
+
+拿到一份同功能的参考实现（`paramproxy.go`，与 api-pack 逐行对照移植）后，对本出口做了一轮改进。两者是**同一功能的平行实现**，本次取长补短而非替换——保留了本实现更优的部分（CONNECT 隧道、443 拒绝、443 方案下不启动、更完整的源站安全头剥离、真实二进制冒烟取证）。
+
+### Fixes
+
+- **修复回退重试丢 POST body 的真 bug**：原实现对 fallback 重试**复用同一个 `upReq`**，而其 body 在第一次 `roundTrip` 后已被消费完，导致 POST/PUT 直连失败回退到 `-fallback` 时**发出空 body**。现改为缓冲 ≤ `maxBufferedReqBody` 的请求体（`bodyReplay`），回退时 `upReq.Clone` + `attachReplayBody` 原样重放。新增 `TestProxyServerHandlerPostBodyReplayedOnFallback` 锁死（直连失败 → fallback 收到的 body 必须等于原始 `hello-body`）。
+
+### Features
+
+- **CORS 跨源读取**：让任意网页能把本出口当图片/资源反代用（api-pack 的核心使用形态）。回显 `Origin` + `OPTIONS` 预检 `204`。**安全取舍**：绝不回写 `Access-Control-Allow-Credentials`——回写会构成「任意网页带凭据读取 loopback 反代响应」这一已知漏洞（与 `/statusz` CORS 收敛同一教训，参考实现恰好踩了这个坑）。新增 `TestProxyServerHandlerCORSPreflight` 断言 `Allow-Credentials` 必须为空。
+- **无目标时的友好降级**（对齐 api-pack）：`/` 返回内嵌的「Proxy URL Generator」生成器页（`assets/proxy-server.html`，`go:embed`）；`/favicon.ico` 重定向门户图标；其余路径重定向回 `moonchan.xyz`。新增 `TestProxyServerHandlerMissingHostShowsGenerator`。
+- **bypass.txt 命中优先直交 `-fallback`**：`ProxyServerOptions` 新增 `AdScript`，命中 bypass 的域名优先走上游兜底代理（与 PAC 主线同一判定），未配置 `-fallback` 时退回正常 fragment/sni/ech。`win/main.go` 传入 `srv.AdScript`。
+- **未指定 `Origin`/`Referer` 时显式删除**：不再把客户端的跨源 `Origin` 原样透传给上游（对齐 api-pack）。
+- **更完整的伪造头剥离**：补齐 `Forwarded` / `CF-Connecting-IP` / `True-Client-IP` / `X-Client-IP` / `Via` / `X-Forwarded-Port`（原先只剥 4 个 `X-Forwarded-*` / `X-Real-Ip`）。
+
 ## 一、 新增 `-proxy-server` 额外出口
 
 `ech-proxy` 原有两个出口形态：**PAC 方案**（本地 CA MITM + CONNECT，需装 CA + 改系统代理）与 **443 / 8443 反代**（按 Host 转发，需 hosts 或真实证书）。本版新增**第三个出口**：一个独立的明文 HTTP 监听端口，实现与 [api-pack](https://github.com/Hana-ame/api-pack) `proxy_host` **完全兼容**的反代契约，**客户端既不用装 CA、也不用改系统代理**，把请求打到该端口即可。

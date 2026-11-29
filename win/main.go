@@ -1011,6 +1011,7 @@ func main() {
 			Addr:                cmd.ProxyServerAddr,
 			Auth:                cmd.Auth,
 			IPMode:              cmd.IPMode,
+			AdScript:            srv.AdScript,
 			AllowPrivateTargets: false,
 			Logger:              logMgr,
 		})

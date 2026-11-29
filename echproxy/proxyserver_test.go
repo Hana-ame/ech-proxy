@@ -3,6 +3,8 @@ package echproxy
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,16 +60,86 @@ func TestProxyServerHandlerUsesProxyHost(t *testing.T) {
 	}
 }
 
-func TestProxyServerHandlerMissingHostIs400(t *testing.T) {
+func TestProxyServerHandlerMissingHostShowsGenerator(t *testing.T) {
 	stubProxyServerRT(t, nil)
 	handler := newProxyServerHandler(ProxyServerOptions{})
+	// 根路径：应返回 URL 生成器页（对齐 api-pack），而非报错。
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("missing proxy_host: status = %d, want 400", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("root no host: status = %d, want 200 (generator page), body=%q", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("root no host Content-Type = %q, want text/html", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "Proxy URL Generator") {
+		t.Errorf("root no host body missing generator page marker")
+	}
+	// 其它路径：重定向回门户。
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/foo", nil)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusFound {
+		t.Fatalf("other path no host: status = %d, want 302", rec2.Code)
 	}
 }
+
+func TestProxyServerHandlerCORSPreflight(t *testing.T) {
+	stubProxyServerRT(t, nil)
+	handler := newProxyServerHandler(ProxyServerOptions{})
+	req := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:8080/", nil)
+	req.Header.Set("Origin", "https://example.org")
+	req.Header.Set("Access-Control-Request-Headers", "X-Host")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS: status = %d, want 204", rec.Code)
+	}
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "https://example.org" {
+		t.Errorf("OPTIONS ACAO = %q, want reflected origin", acao)
+	}
+	// 关键安全断言：绝不回写 Allow-Credentials，避免任意网页带凭据读 loopback 反代响应。
+	if creds := rec.Header().Get("Access-Control-Allow-Credentials"); creds != "" {
+		t.Errorf("OPTIONS must not set Allow-Credentials, got %q", creds)
+	}
+}
+
+func TestProxyServerHandlerPostBodyReplayedOnFallback(t *testing.T) {
+	origRT := roundTripFn
+	roundTripFn = func(req *http.Request, mode, ipMode string) (*http.Response, error) {
+		// 直连失败； body 已被消费，验证回退能否重放。
+		_, _ = io.ReadAll(req.Body)
+		return nil, errors.New("direct blocked")
+	}
+	t.Cleanup(func() { roundTripFn = origRT })
+
+	var fbBody string
+	origFB := getFallbackTransport()
+	SetFallbackRoundTripper(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		fbBody = string(b)
+		return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+	}))
+	t.Cleanup(func() { SetFallbackRoundTripper(origFB) })
+
+	handler := newProxyServerHandler(ProxyServerOptions{})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/upload?proxy_host=example.com", strings.NewReader("hello-body"))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (fallback succeeded), body=%q", rec.Code, rec.Body.String())
+	}
+	if fbBody != "hello-body" {
+		t.Errorf("fallback replayed body = %q, want %q (POST body must be buffered & replayed)", fbBody, "hello-body")
+	}
+}
+
+// roundTripperFunc 让测试能以内联闭包充当 http.RoundTripper。
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestProxyServerHandlerIPHostForbidden(t *testing.T) {
 	stubProxyServerRT(t, nil)

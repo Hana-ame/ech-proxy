@@ -1,8 +1,11 @@
 package echproxy
 
 import (
+	"context"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +21,9 @@ import (
 	"github.com/Hana-ame/ech-proxy/echproxy/rewrite"
 )
 
+//go:embed assets/proxy-server.html
+var paramProxyGeneratorHTML string
+
 // ProxyServerOptions 配置「api-pack proxy_host 兼容出口」这一独立监听端口。
 //
 // 这是除 PAC 方案（本地 CA MITM + CONNECT）与 443/8443 反代之外的第三个出口：
@@ -29,7 +35,9 @@ type ProxyServerOptions struct {
 	Addr string
 	Auth *AuthConfig
 	// IPMode 为空时 CONNECT 隧道回退到全局当前 ip_mode（与原域名透传语义一致）。
-	IPMode              string
+	IPMode string
+	// AdScript 为空时本出口不做 bypass.txt 判定；传入后命中 bypass 的域名优先直交 -fallback。
+	AdScript            *rewrite.AdScriptManager
 	AllowPrivateTargets bool
 	Logger              *logger.Manager
 }
@@ -86,6 +94,24 @@ func newProxyServerHandler(opts ProxyServerOptions) http.Handler {
 			clientIP = r.RemoteAddr
 		}
 
+		// CORS：让任意网页能跨源把本出口当图片/资源反代用（对齐 api-pack 的使用形态）。
+		// 安全取舍：绝不回写 Access-Control-Allow-Credentials —— 回写会构成「任意网页可读取
+		// 带凭据的 loopback 反代响应」这一已知漏洞（与 /statusz CORS 收敛同一教训）。
+		// 图片/资源类跨源读取不需要凭据，功能不受影响。
+		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD")
+			if h := r.Header.Get("Access-Control-Request-Headers"); h != "" {
+				w.Header().Set("Access-Control-Allow-Headers", h)
+			}
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
 		if opts.Auth != nil && opts.Auth.Enabled() {
 			ok, err := opts.Auth.Check(r, clientIP)
 			if err != nil || !ok {
@@ -112,7 +138,20 @@ func newProxyServerHandler(opts ProxyServerOptions) http.Handler {
 		)
 		targetHost = netdial.CleanHost(targetHost)
 		if targetHost == "" {
-			http.Error(w, "Proxy Error: missing target host (use ?proxy_host= / X-Host / params)", http.StatusBadRequest)
+			// 与 api-pack 一致：未指定目标时，根路径给一个 URL 生成器页，其余路径重定向回门户。
+			// 注意：这是「无目标」的友好降级，绝不能与「目标非法」混为一谈。
+			switch {
+			case r.URL.Path == "/favicon.ico":
+				w.Header().Set("Location", "https://moonchan.xyz/favicon.ico")
+				w.WriteHeader(http.StatusFound)
+			case r.URL.Path == "/" || r.URL.Path == "":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, paramProxyGeneratorHTML)
+			default:
+				w.Header().Set("Location", "https://moonchan.xyz/")
+				w.WriteHeader(http.StatusFound)
+			}
 			return
 		}
 		if net.ParseIP(targetHost) != nil || !strings.Contains(targetHost, ".") {
@@ -184,31 +223,64 @@ func newProxyServerHandler(opts ProxyServerOptions) http.Handler {
 		upReq.Header.Del("Proxy-Authenticate")
 		upReq.Header.Del("Proxy-Authorization")
 		upReq.Header.Del("Host")
-		if referer != "" {
-			upReq.Header.Set("Referer", referer)
-		}
 		if origin != "" {
 			upReq.Header.Set("Origin", origin)
+		} else {
+			// 未显式指定 Origin 时删除，避免把客户端的跨源 Origin 原样带给上游（对齐 api-pack）。
+			upReq.Header.Del("Origin")
+		}
+		if referer != "" {
+			upReq.Header.Set("Referer", referer)
+		} else {
+			upReq.Header.Del("Referer")
 		}
 		if cookieHeader != "" {
 			upReq.Header.Set("Cookie", cookieHeader)
 		}
-		// 客户端可伪造的转发痕迹头不透传，避免上游看到伪造 IP。
-		for _, k := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-Ip"} {
+		// 客户端可伪造的转发痕迹 / 代理痕迹头不透传，避免上游看到伪造 IP 或代理链。
+		for _, k := range []string{
+			"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-Port",
+			"X-Real-Ip", "Forwarded", "True-Client-Ip", "Cf-Connecting-Ip", "X-Client-Ip", "Via",
+		} {
 			upReq.Header.Del(k)
+		}
+		// 缓冲小体积请求体（≤ maxBufferedReqBody），使直连失败回退到 -fallback 时能原样重放，
+		// 否则 POST/PUT 的 body 在第一次 roundTrip 后已被消费，回退重试会发出空 body。
+		var bodyReplay []byte
+		if upReq.Body != nil && upReq.ContentLength >= 0 && upReq.ContentLength <= maxBufferedReqBody {
+			if b, rerr := io.ReadAll(io.LimitReader(upReq.Body, maxBufferedReqBody+1)); rerr == nil && len(b) <= maxBufferedReqBody {
+				bodyReplay = b
+				attachReplayBody(upReq, bodyReplay)
+			}
 		}
 		upReq.Host = targetHost
 		upReq.ContentLength = r.ContentLength
 
 		start := time.Now()
-		resp, err := roundTripFn(upReq, "auto", opts.IPMode)
-		if err == nil {
+		var resp *http.Response
+		// bypass.txt 命中的域名优先直交上游兜底代理（与 PAC 主线同一判定、同一出口），
+		// 未配置 -fallback 时退回正常 fragment/sni/ech 路径。
+		if opts.AdScript != nil && opts.AdScript.IsBypassed(targetHost, targetHost) && getFallbackTransport() != nil {
+			fbReq := upReq.Clone(reqCtx)
+			attachReplayBody(fbReq, bodyReplay)
+			if resp2, ferr := getFallbackTransport().RoundTrip(fbReq); ferr == nil {
+				debugLogf("[proxy-server] bypass rule matched for %s -> forwarded via upstream proxy (%s)", targetHost, GetFallbackProxy())
+				resp, err = resp2, nil
+			}
+		}
+		if resp == nil && err == nil {
+			resp, err = roundTripFn(upReq, "auto", opts.IPMode)
+		}
+		if resp != nil && err == nil {
 			debugLogf("[proxy-server] %s %s %s -> %s (%s, %v)", clientIP, r.Method, reqPath, targetHost, resp.Status, time.Since(start))
 		}
 		// 直连分片被封时无感逃逸到上游兜底代理（与 PAC 主线同一规则、同一开关）。
-		if err != nil && !cloudflare_ech.IsCertError(err) && !isClientGone(r) {
+		// 重放 body：用缓冲的 bodyReplay 克隆一份新请求，绝不复用已消费完 body 的 upReq。
+		if err != nil && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && !isClientGone(r) {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
-				if resp2, ferr := fbTransport.RoundTrip(upReq); ferr == nil {
+				fbReq := upReq.Clone(reqCtx)
+				attachReplayBody(fbReq, bodyReplay)
+				if resp2, ferr := fbTransport.RoundTrip(fbReq); ferr == nil {
 					log.Printf("[proxy-server] upstream failed for %s (%v), fell back to upstream proxy (%s)", targetHost, err, GetFallbackProxy())
 					resp, err = resp2, nil
 				}

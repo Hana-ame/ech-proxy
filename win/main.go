@@ -96,6 +96,12 @@ func FlagOverviewText() string {
     -hide-console       启动后隐藏控制台窗口到系统托盘
     -fallback <代理>    上游代理兜底：直连分片被封时无感逃逸（443 方案下同样生效）
                         例：-fallback 127.0.0.1:10809 / -fallback socks5://127.0.0.1:10808
+    -proxy-server <地址> 额外出口（api-pack proxy_host 兼容，默认关闭）：
+                        设置监听地址即开启，如 -proxy-server 127.0.0.1:8080
+                        客户端无需装 CA / 不改系统代理，用 ?proxy_host=<域名>（或 X-Host 头 /
+                        params base64 JSON）指定目标，proxy_scheme/proxy_referer/proxy_cookie 覆盖请求头；
+                        上游请求全部经 fragment/sni/ech 转发，直连被封时同样回落 -fallback。
+                        例：curl "http://127.0.0.1:8080/" -H "X-Host: example.com"
     -no-tray            禁用系统托盘图标
     -local-ip <ip>      指定首选 DoH 引导 IP
     -v                  输出逐请求详细调试日志
@@ -140,6 +146,7 @@ type CLICommand struct {
 	AdScriptInterval time.Duration
 	NoAutoUpdate     bool
 	FallbackProxy    string
+	ProxyServerAddr  string
 	LogDir           string
 	LogFile          string
 	NoLogFile        bool
@@ -350,6 +357,9 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	checkUpdateAlias := fs.Bool("check-update", false, "立即更新")
 	noAutoUpdate := fs.Bool("no-auto-update", envBool(getenv("ECH_PROXY_NO_AUTO_UPDATE")), "禁用自动更新")
 	fallbackProxy := fs.String("fallback", getenv("ECH_PROXY_FALLBACK"), "上游代理兜底（直连分片被封时无感逃逸，如 127.0.0.1:10809 / socks5://127.0.0.1:10808）")
+	// proxy-server 出口：默认为空（不开启）。设置即开启一个独立监听端口，
+	// 提供 api-pack proxy_host 兼容的反代；上游请求全部经 fragment/sni/ech 转发。
+	proxyServerAddr := fs.String("proxy-server", getenv("ECH_PROXY_PROXY_SERVER"), "额外出口（api-pack proxy_host 兼容，默认关闭）：设置监听地址即开启，如 127.0.0.1:8080")
 	logDir := fs.String("log-dir", getenv("ECH_PROXY_LOG_DIR"), "日志目录")
 	logFile := fs.String("log-file", getenv("ECH_PROXY_LOG_FILE"), "日志文件")
 	noLogFile := fs.Bool("no-log-file", envBool(getenv("ECH_PROXY_NO_LOG_FILE")), "禁用日志文件")
@@ -461,6 +471,10 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		return CLICommand{}, fmt.Errorf("-local 与 -http 互斥")
 	}
 
+	// proxy-server 出口绝不占用 443：443 是 .*.443.exe 专用监听端口，避免两个出口抢同一端口。
+	if ps := strings.TrimSpace(*proxyServerAddr); ps != "" && echproxy.IsPort443(ps) {
+		return CLICommand{}, fmt.Errorf("-proxy-server 禁止监听 443 端口 (%s)", ps)
+	}
 	shorthandCount := 0
 	for _, b := range []bool{*flag4, *flag6, *flagDual} {
 		if b {
@@ -556,6 +570,7 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		AdScriptInterval: *adScriptInterval,
 		NoAutoUpdate:     noAutoUpd,
 		FallbackProxy:    strings.TrimSpace(*fallbackProxy),
+		ProxyServerAddr:  strings.TrimSpace(*proxyServerAddr),
 		LogDir:           strings.TrimSpace(*logDir),
 		LogFile:          strings.TrimSpace(*logFile),
 		NoLogFile:        *noLogFile,
@@ -984,6 +999,37 @@ func main() {
 	// 幂等：main() 中通常已设置过，此处仅在服务启动时补齐（SetFallbackProxy 同值会提前返回）。
 	if fb := strings.TrimSpace(cmd.FallbackProxy); fb != "" {
 		echproxy.SetFallbackProxy(fb)
+	}
+
+	// 额外出口（api-pack proxy_host 兼容）：默认关闭，-proxy-server 设置了监听地址才开启。
+	// 该出口与主监听端口完全独立，仅当显式传 flag 时存在；上游请求统一经 fragment/sni/ech 转发。
+	// 必须在 SetFallbackProxy 之后启动，直连被封时的无感逃逸才会命中已配置的兜底代理。
+	// 443 方案纪律：仅与 listen 443 有关，其余出口一律不运行。
+	var proxySrv *http.Server
+	if !cmd.LocalProxy {
+		ps, _, psErr := echproxy.ServeProxyServer(echproxy.ProxyServerOptions{
+			Addr:                cmd.ProxyServerAddr,
+			Auth:                cmd.Auth,
+			IPMode:              cmd.IPMode,
+			AllowPrivateTargets: false,
+			Logger:              logMgr,
+		})
+		if psErr != nil {
+			echproxy.RecordFatalError("ProxyServer", psErr)
+			if logMgr != nil {
+				logMgr.Sync()
+				_ = logMgr.Close()
+			}
+			os.Exit(1)
+		}
+		proxySrv = ps
+	}
+	if proxySrv != nil {
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = proxySrv.Shutdown(shutCtx)
+		}()
 	}
 
 	// 在 .*.443.exe 下（cmd.LocalProxy == true），只有 443 方案开启，系统代理、更新器、托盘等一律不运行

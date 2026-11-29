@@ -1,3 +1,29 @@
+## v3.9.1
+
+> **本次为 patch 版本**：修复 v3.9.0 的 `-proxy-server` 出口在回退重试时丢 POST body 的真 bug，并对照 api-pack 参考实现补齐 CORS / URL 生成器页 / bypass 优先 / 伪造头剥离（均属该新出口自身的完善，不动其它出口与默认行为），故 3.9.0 → 3.9.1。变更详情见 [changelog/2026-11-30-proxy-server-exit.md](changelog/2026-11-30-proxy-server-exit.md)。
+
+### Fixes
+
+- **修复回退重试丢 POST body（v3.9.0 真 bug）**：v3.9.0 的 `-proxy-server` 出口在直连失败回退到 `-fallback` 时**复用同一个 `upReq`**，而其 body 在第一次 `roundTrip` 后已被消费完，导致 POST/PUT 回退重试**发出空 body**。现缓冲 ≤ `maxBufferedReqBody` 的请求体，回退时 `upReq.Clone` + `attachReplayBody` 原样重放。新增 `TestProxyServerHandlerPostBodyReplayedOnFallback` 锁死（直连失败 → fallback 收到的 body 必须等于原始 `hello-body`）。
+
+### Features（对齐 api-pack 使用形态）
+
+- **CORS 跨源读取**：让任意网页能把本出口当图片/资源反代用。回显 `Origin` + `OPTIONS` 预检 `204`。**安全取舍**：绝不回写 `Access-Control-Allow-Credentials`（回写会构成「任意网页带凭据读 loopback 反代响应」这一已知漏洞，与 `/statusz` CORS 收敛同一教训）。新增 `TestProxyServerHandlerCORSPreflight` 断言 `Allow-Credentials` 必须为空。
+- **无目标时友好降级**：`/` 返回内嵌「Proxy URL Generator」生成器页（`assets/proxy-server.html`，`go:embed`）；`/favicon.ico` 与其余路径重定向门户。新增 `TestProxyServerHandlerMissingHostShowsGenerator`。
+- **bypass.txt 命中优先直交 `-fallback`**：`ProxyServerOptions` 新增 `AdScript`（`win/main.go` 传入 `srv.AdScript`），命中 bypass 的域名优先走上游兜底代理，未配置 `-fallback` 时退回正常 fragment/sni/ech。
+- **未指定 `Origin`/`Referer` 时显式删除**：不再把客户端的跨源 `Origin` 原样透传给上游。
+- **更完整的伪造头剥离**：补齐 `Forwarded` / `CF-Connecting-IP` / `True-Client-IP` / `X-Client-IP` / `Via` / `X-Forwarded-Port`。
+
+### Tests
+
+- `-proxy-server` 出口单测扩到 9 个（全离线，stub `roundTripFn`）：转发与 URL/Host 拼装、无目标生成器页、OPTIONS 预检 + 无凭据断言、POST body 回退重放、IP 目标 403、`X-Host` + 头覆盖、`params` base64 JSON、3xx `Location` 重写、`ServeProxyServer` 空 addr 不监听 / 443 拒绝。
+
+### Verification
+
+- 本地：`go build ./...`、`go vet ./...` 通过；改动文件 `gofmt` clean；`go test ./echproxy/ -run 'TestProxyServer|TestServeProxyServer'` 9/9 PASS；`go test ./echproxy/ ./win/` 全绿。
+- 真实二进制冒烟：生成器页 `200` + `Proxy URL Generator` marker 命中；`OPTIONS` `204`；`Access-Control-Allow-Origin` 回显且**无** `Access-Control-Allow-Credentials`；根路径 `X-Host: www.baidu.com` 转发 `200`；`/img` 的上游 `301` 其 `Location` 正确重写为仍经本出口（带回 `proxy_host`/`proxy_scheme`）。
+- 注：`TestNyaaFragmentDo` 在墙内本地网络下因 `nyaa.si` 整 IP TLS 全 RST 而失败，与本版无关；CI 上通过。
+
 ## v3.9.0
 
 > **本次为 minor 版本**：新增 `-proxy-server` 额外出口（新功能：一个 api-pack `proxy_host` 兼容的独立监听端口，客户端无需装 CA / 不改系统代理），不改既有 PAC / 443 / 8443 三方案的默认行为与配置语义，故 3.8.2 → 3.9.0。变更详情见 [changelog/2026-11-30-proxy-server-exit.md](changelog/2026-11-30-proxy-server-exit.md)。

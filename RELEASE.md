@@ -1,3 +1,24 @@
+## v3.10.0
+
+> **本次为 minor 版本**：全代理模式劫持加固。切断 PAC 二级全局代理 Failover，拆分 DIRECT bypass 与代理 bypass，重构 fragment/sni/ech 探测链并隔离 IP 冷却，清理 Windows 系统代理残留。变更详情见 [changelog/2026-12-01-all-mode-hijack-hardening.md](changelog/2026-12-01-all-mode-hijack-hardening.md)。
+
+### Fixes
+
+- **切断 PAC 二级全局代理 Failover**：`PROXY_STR` 从 `PROXY <ech-proxy>; <fallback>` 改为 `PROXY <ech-proxy>; DIRECT`，避免 Chromium / Edge / WinHTTP 在 ech-proxy 瞬时失败时把本地代理标记 Bad Proxy 约 5 分钟、期间全站静默逃逸到全局代理。
+- **拆分 DIRECT bypass 与代理 bypass**：国内网银、支付、Windows Update、Apple 系统更新、OCSP/CRL 等域名统一走 `DIRECT`，不再消耗 `-fallback` 流量；`bypass.txt` 境外敏感域名仍走 `FALLBACK_STR`。
+- **清理 Windows 系统代理残留**：切换到 PAC / 直连且 `proxyServer == ""` 时删除注册表 `ProxyServer`，防止不解析 PAC 的程序偷跑旧全局代理。
+- **重构 RoundTrip 探测链**：先按 `DetectTransportModeWithStatus` 选择首试通道；`MarkBadIP` 仅在 TCP 建连超时/拒绝时调用，TLS 握手失败不再跨通道连坐；Singleflight 未命中缓存时继续完整探测；`directDo` 成功写入路由缓存；删除 `sni` 重复尝试。
+
+### Improvements
+
+- **本地并发上限提升**：`DefaultPerPeerMaxTunnels` 128 → 512，`DefaultGlobalMaxTunnels` 1024 → 2048，`tlsChan` / `plainChan` 缓冲 128 → 512。
+- **Fallback 可观测性**：服务端完整探测失败后才允许 fallback，日志改为 `Direct/Frag/SNI/ECH all failed`，`/statusz` 新增 `fallback_hits` 计数。
+
+### Tests
+
+- 新增 PAC 无二级 Failover / DIRECT bypass、bypass 域名归一化、ECH 探测与服务端 fallback 相关回归测试。
+- CI 全绿：Go CI & Smoke Test（`-race` 全量测试、跨平台交叉编译、CLI 验证）、ech-proxy build、Flutter FFI contract、Generic libech C-Shared Library。
+
 ## v3.9.1
 
 > **本次为 patch 版本**：修复 v3.9.0 的 `-proxy-server` 出口在回退重试时丢 POST body 的真 bug，并对照 api-pack 参考实现补齐 CORS / URL 生成器页 / bypass 优先 / 伪造头剥离（均属该新出口自身的完善，不动其它出口与默认行为），故 3.9.0 → 3.9.1。变更详情见 [changelog/2026-11-30-proxy-server-exit.md](changelog/2026-11-30-proxy-server-exit.md)。

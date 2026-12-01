@@ -194,12 +194,10 @@ func TestPACNoSecondaryGlobalFailoverAndDirectBypass(t *testing.T) {
 		[]string{"windowsupdate.com", "icbc.com.cn"},
 	)
 	if !strings.Contains(pac, `var PROXY_STR = "PROXY 127.0.0.1:8443; DIRECT";`) {
-		t.Fatalf("PROXY_STR must cut off secondary global proxy failover, got:
-%s", pac)
+		t.Fatalf("PROXY_STR must cut off secondary global proxy failover, got:\n%s", pac)
 	}
 	if strings.Contains(pac, `PROXY 127.0.0.1:8443; PROXY 127.0.0.1:7890`) {
-		t.Fatalf("PROXY_STR must NEVER chain fallback proxy as secondary failover, got:
-%s", pac)
+		t.Fatalf("PROXY_STR must NEVER chain fallback proxy as secondary failover, got:\n%s", pac)
 	}
 	for _, want := range []string{
 		`var FALLBACK_STR = "PROXY 127.0.0.1:7890; DIRECT";`,
@@ -209,8 +207,7 @@ func TestPACNoSecondaryGlobalFailoverAndDirectBypass(t *testing.T) {
 		`"claude.ai":true`,
 	} {
 		if !strings.Contains(pac, want) {
-			t.Errorf("PAC missing %q:
-%s", want, pac)
+			t.Errorf("PAC missing %q:\n%s", want, pac)
 		}
 	}
 }

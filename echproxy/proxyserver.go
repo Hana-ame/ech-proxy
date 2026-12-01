@@ -257,13 +257,17 @@ func newProxyServerHandler(opts ProxyServerOptions) http.Handler {
 		upReq.ContentLength = r.ContentLength
 
 		start := time.Now()
+		isDirectBypassed := opts.AdScript != nil && opts.AdScript.IsDirectBypassed(targetHost, targetHost)
 		var resp *http.Response
-		// bypass.txt 命中的域名优先直交上游兜底代理（与 PAC 主线同一判定、同一出口），
-		// 未配置 -fallback 时退回正常 fragment/sni/ech 路径。
-		if opts.AdScript != nil && opts.AdScript.IsBypassed(targetHost, targetHost) && getFallbackTransport() != nil {
+		// 直连绕过域（国内网银/系统更新/OCSP 等）直接走 direct，绝不消耗上游全局代理流量；
+		// bypass.txt 命中的境外绕过域优先直交上游兜底代理（与 PAC 主线同一判定、同一出口）。
+		if isDirectBypassed {
+			resp, err = roundTripFn(upReq, "direct", opts.IPMode)
+		} else if opts.AdScript != nil && opts.AdScript.IsBypassed(targetHost, targetHost) && getFallbackTransport() != nil {
 			fbReq := upReq.Clone(reqCtx)
 			attachReplayBody(fbReq, bodyReplay)
 			if resp2, ferr := getFallbackTransport().RoundTrip(fbReq); ferr == nil {
+				fallbackHitCount.Add(1)
 				debugLogf("[proxy-server] bypass rule matched for %s -> forwarded via upstream proxy (%s)", targetHost, GetFallbackProxy())
 				resp, err = resp2, nil
 			}
@@ -274,13 +278,14 @@ func newProxyServerHandler(opts ProxyServerOptions) http.Handler {
 		if resp != nil && err == nil {
 			debugLogf("[proxy-server] %s %s %s -> %s (%s, %v)", clientIP, r.Method, reqPath, targetHost, resp.Status, time.Since(start))
 		}
-		// 直连分片被封时无感逃逸到上游兜底代理（与 PAC 主线同一规则、同一开关）。
+		// 直连/分片/SNI/ECH 全失败时无感逃逸到上游兜底代理（与 PAC 主线同一规则、同一开关）。
 		// 重放 body：用缓冲的 bodyReplay 克隆一份新请求，绝不复用已消费完 body 的 upReq。
-		if err != nil && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && !isClientGone(r) {
+		if err != nil && !isDirectBypassed && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && !isClientGone(r) {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
 				fbReq := upReq.Clone(reqCtx)
 				attachReplayBody(fbReq, bodyReplay)
 				if resp2, ferr := fbTransport.RoundTrip(fbReq); ferr == nil {
+					fallbackHitCount.Add(1)
 					log.Printf("[proxy-server] upstream failed for %s (%v), fell back to upstream proxy (%s)", targetHost, err, GetFallbackProxy())
 					resp, err = resp2, nil
 				}

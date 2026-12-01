@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	DefaultPerPeerMaxTunnels = 128
-	DefaultGlobalMaxTunnels  = 1024
+	DefaultPerPeerMaxTunnels = 512
+	DefaultGlobalMaxTunnels  = 2048
 	DefaultTunnelIdleTimeout = 60 * time.Second
 	authFailureWindow        = 5 * time.Minute
 	maxAuthFailures          = 10
@@ -558,7 +558,7 @@ func isWebSocketUpgrade(r *http.Request) bool {
 }
 
 // dialWebSocketUpstream 为 MITM 隧道内的 WebSocket 升级建立到上游的原始连接。
-//   - TLS 目标（wss://，CONNECT 443）：优先走 ech.DialRawTLS（DoH 解析 + uTLS 指纹 + ClientHello 分片）；
+//   - TLS 目标（wss://）：先尝试标准直连 TLS（快速超时），失败后再走 ech.DialRawTLS（DoH + uTLS + ClientHello 分片）；
 //   - 明文目标（ws://）：直接走 dialConnectFn。
 func dialWebSocketUpstream(ctx context.Context, host, port string, upstreamTLS bool, ipMode string) (net.Conn, error) {
 	if !upstreamTLS {
@@ -567,27 +567,32 @@ func dialWebSocketUpstream(ctx context.Context, host, port string, upstreamTLS b
 	if port == "" {
 		port = "443"
 	}
+	directCtx, directCancel := context.WithTimeout(ctx, 3*time.Second)
+	raw, err := dialConnectFn(directCtx, host, port, ipMode)
+	directCancel()
+	if err == nil {
+		tc := tls.Client(raw, &tls.Config{
+			ServerName: host,
+			RootCAs:    netdial.RootPool(),
+			MinVersion: tls.VersionTLS12,
+		})
+		hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		hsErr := tc.HandshakeContext(hctx)
+		cancel()
+		if hsErr == nil {
+			return tc, nil
+		}
+		_ = raw.Close()
+		err = hsErr
+	}
 	if port == "443" && net.ParseIP(host) == nil {
-		if c, err := cloudflare_ech.DialRawTLS(ctx, host, ipMode); err == nil {
+		if c, derr := cloudflare_ech.DialRawTLS(ctx, host, ipMode); derr == nil {
 			return c, nil
+		} else if err == nil {
+			err = derr
 		}
 	}
-	raw, err := dialConnectFn(ctx, host, port, ipMode)
-	if err != nil {
-		return nil, err
-	}
-	tc := tls.Client(raw, &tls.Config{
-		ServerName: host,
-		RootCAs:    netdial.RootPool(),
-		MinVersion: tls.VersionTLS12,
-	})
-	hctx, cancel := context.WithTimeout(ctx, netdial.DialTimeout)
-	defer cancel()
-	if err := tc.HandshakeContext(hctx); err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	return tc, nil
+	return nil, err
 }
 
 // writeRawUpgradeRequest 把 WebSocket 升级请求原样写给上游。

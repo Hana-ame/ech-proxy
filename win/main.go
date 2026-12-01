@@ -774,7 +774,7 @@ func runToolAction(cmd CLICommand, out io.Writer) int {
 		} else {
 			fmt.Fprintf(out, "// warning: fetch bypass list failed: %v\n", err)
 		}
-		fmt.Fprint(out, echproxy.GeneratePACWithRules(nil, cmd.Addr, cmd.AllMode, cmd.FallbackProxy, wl, echproxy.MergeWithDefaultSensitiveBypass(bp)))
+		fmt.Fprint(out, echproxy.GeneratePACWithAllRules(nil, cmd.Addr, cmd.AllMode, cmd.FallbackProxy, wl, echproxy.MergeWithForeignSensitiveBypass(bp), echproxy.DefaultDirectBypassDomains()))
 		return 0
 	case "sysproxy-pac":
 		mgr := NewSysProxyManager(cmd.Addr, nil)

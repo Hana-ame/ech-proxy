@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Hana-ame/ech-proxy/echproxy/config"
@@ -50,7 +51,13 @@ var (
 	fallbackProxyMu   sync.RWMutex
 	fallbackProxyRaw  string
 	fallbackTransport http.RoundTripper
+	fallbackHitCount  atomic.Uint64
 )
+
+// FallbackHitCount 返回本次进程生命周期内通过服务端回落到上游全局代理的请求总数（供 /statusz 观测）。
+func FallbackHitCount() uint64 {
+	return fallbackHitCount.Load()
+}
 
 // SetFallbackRoundTripper 设置自定义 fallback RoundTripper（供单元测试注入模拟）。
 func SetFallbackRoundTripper(rt http.RoundTripper) {
@@ -329,11 +336,16 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 		}
 		attachReplayBody(outReq, bodyReplay)
 
+		isDirectBypassed := adScript != nil && adScript.IsDirectBypassed(host, uc.Host)
 		var resp *http.Response
-		if adScript != nil && adScript.IsBypassed(host, uc.Host) {
+		if isDirectBypassed {
+			// 国内网银/支付、系统更新、OCSP/CRL 等直连绕过域：直接走 direct，绝不走上游全局代理消耗流量。
+			resp, err = roundTripFn(outReq, "direct", uc.IPMode)
+		} else if adScript != nil && adScript.IsBypassed(host, uc.Host) {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
 				resp, err = fbTransport.RoundTrip(outReq)
 				if err == nil {
+					fallbackHitCount.Add(1)
 					debugLogf("[%s] Bypass rule matched for %s -> forwarded directly to upstream proxy (%s)", clientIP, uc.Host, GetFallbackProxy())
 				}
 			} else {
@@ -355,7 +367,7 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 			}
 		}
 
-		if err != nil && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && (c.Request.Context().Err() == nil) {
+		if err != nil && !isDirectBypassed && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && (c.Request.Context().Err() == nil) {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
 				if bodyReplay != nil {
 					c.Request.Body = io.NopCloser(bytes.NewReader(bodyReplay))
@@ -363,7 +375,8 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 				if fbReq, herr := buildUpstreamRequestWithScheme(c, uc, targetScheme, reqPort); herr == nil {
 					attachReplayBody(fbReq, bodyReplay)
 					if fbResp, fberr := fbTransport.RoundTrip(fbReq); fberr == nil {
-						log.Printf("[%s] Direct connection failed for %s (%v), seamlessly fell back to upstream proxy (%s)", clientIP, uc.Host, err, GetFallbackProxy())
+						fallbackHitCount.Add(1)
+						log.Printf("[%s] Direct/Frag/SNI/ECH all failed for %s (%v), seamlessly fell back to upstream proxy (%s)", clientIP, uc.Host, err, GetFallbackProxy())
 						outReq, resp, err = fbReq, fbResp, nil
 					}
 				}

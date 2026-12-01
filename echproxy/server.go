@@ -59,6 +59,7 @@ var (
 	DefaultSystemHostsPath    = config.DefaultSystemHostsPath
 	GeneratePAC               = config.GeneratePAC
 	GeneratePACWithRules      = config.GeneratePACWithRules
+	GeneratePACWithAllRules   = config.GeneratePACWithAllRules
 	FetchBytes                = netdial.FetchBytes
 	CleanHost                 = netdial.CleanHost
 	ExtractPort               = netdial.ExtractPort
@@ -91,7 +92,9 @@ var (
 	// 本地 pac.txt 优先：解析与探测入口统一从 rewrite 暴露，避免 win/ 与 echproxy/ 各写一份判定。
 	ResolveWhitelistSource          = rewrite.ResolveWhitelistSource
 	ResolveBypassSource             = rewrite.ResolveBypassSource
+	DefaultDirectBypassDomains      = rewrite.DefaultDirectBypassDomains
 	MergeWithDefaultSensitiveBypass = rewrite.MergeWithDefaultSensitiveBypass
+	MergeWithForeignSensitiveBypass = rewrite.MergeWithForeignSensitiveBypass
 	DefaultLocalWhitelistCandidates = rewrite.DefaultLocalWhitelistCandidates
 	DefaultLocalBypassCandidates    = rewrite.DefaultLocalBypassCandidates
 	IsLocalWhitelistSource          = rewrite.IsLocalWhitelistSource
@@ -624,8 +627,8 @@ func (s *Server) Serve() error {
 }
 
 func (s *Server) serveDualModeTLS() error {
-	tlsChan := &chanListener{addr: s.Listener.Addr(), ch: make(chan net.Conn, 128), done: make(chan struct{})}
-	plainChan := &chanListener{addr: s.Listener.Addr(), ch: make(chan net.Conn, 128), done: make(chan struct{})}
+	tlsChan := &chanListener{addr: s.Listener.Addr(), ch: make(chan net.Conn, 512), done: make(chan struct{})}
+	plainChan := &chanListener{addr: s.Listener.Addr(), ch: make(chan net.Conn, 512), done: make(chan struct{})}
 
 	SafeGo("serveDualModeTLS-TLS", func() {
 		_ = s.HTTPServer.Serve(tls.NewListener(tlsChan, s.HTTPServer.TLSConfig))

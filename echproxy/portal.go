@@ -207,6 +207,7 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 			"bypass_source":     bypassSource,
 			"bypass_kind":       bypassKind,
 			"bypass_path":       bypassPath,
+			"fallback_hits":     FallbackHitCount(),
 			"adult_sites_count": adultSitesCount,
 			"blocklist_count":   blocklistCount,
 			"log_file":          logFile,
@@ -251,19 +252,22 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 				global = opts.AllMode
 			}
 		}
-		var wl, bp []string
+		var wl, proxyBP, directBP []string
 		if opts.AdScript != nil {
 			wl = opts.AdScript.Whitelist()
-			bp = opts.AdScript.BypassList()
+			proxyBP = opts.AdScript.ProxyBypassList()
+			directBP = opts.AdScript.DirectBypassList()
+		} else {
+			directBP = rewrite.DefaultDirectBypassDomains()
 		}
-		// fallback 仅用于本 PAC 脚本文本内容（客户端侧兜底），绝不在这里修改服务端全局兜底代理：
+		// fallback 仅用于本 PAC 脚本文本内容（BYPASS 与非白名单的客户端侧兜底），绝不在这里修改服务端全局兜底代理：
 		// 该路由是 loopback 上的无鉴权 GET，任意网页都能发起，历史上 SetFallbackProxy(fallback)
 		// 会让恶意页面一条 GET 就把全局上游代理改成任意地址（安全 issue #39）。
 		fallback := c.Query("fallback")
 		if strings.TrimSpace(fallback) == "" {
 			fallback = GetFallbackProxy()
 		}
-		pac := config.GeneratePACWithRules(nil, proxyAddr, global, fallback, wl, bp)
+		pac := config.GeneratePACWithAllRules(nil, proxyAddr, global, fallback, wl, proxyBP, directBP)
 		c.Header("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 		c.String(http.StatusOK, pac)

@@ -478,6 +478,7 @@ type AdScriptManager struct {
 	whitelistPtr     atomic.Pointer[[]string]
 	whitelistHistory [][]string
 	bypassPtr        atomic.Pointer[[]string]
+	proxyBypassPtr   atomic.Pointer[[]string]
 	adultSites       []string
 
 	scriptBytes []byte
@@ -552,6 +553,8 @@ func NewAdScriptManager(opts AdScriptOptions) *AdScriptManager {
 	m.whitelistPtr.Store(&emptyWL)
 	defaultBypass := defaultSensitiveBypassNormalized()
 	m.bypassPtr.Store(&defaultBypass)
+	defaultProxyBypass := defaultForeignSensitiveBypassNormalized()
+	m.proxyBypassPtr.Store(&defaultProxyBypass)
 	m.enabled.Store(opts.Enabled && !opts.SkipAdScript)
 	m.skipAdBlock.Store(opts.SkipAdBlock)
 	m.allMode.Store(opts.AllMode)
@@ -906,9 +909,45 @@ func (m *AdScriptManager) bypassSliceReadOnly() []string {
 	return *ptr
 }
 
+func (m *AdScriptManager) proxyBypassSliceReadOnly() []string {
+	if m == nil {
+		return defaultForeignSensitiveBypassNormalized()
+	}
+	ptr := m.proxyBypassPtr.Load()
+	if ptr == nil || len(*ptr) == 0 {
+		return defaultForeignSensitiveBypassNormalized()
+	}
+	return *ptr
+}
+
 func (m *AdScriptManager) BypassList() []string {
 	src := m.bypassSliceReadOnly()
 	return append([]string(nil), src...)
+}
+
+// ProxyBypassList 返回应转交上游全局代理（FALLBACK_STR）的绕过域名列表（不含国内网银/系统更新/OCSP 等直连绕过域）。
+func (m *AdScriptManager) ProxyBypassList() []string {
+	src := m.proxyBypassSliceReadOnly()
+	return append([]string(nil), src...)
+}
+
+// DirectBypassList 返回应直接 DIRECT 绕过（绝不走上游全局代理）的域名列表。
+func (m *AdScriptManager) DirectBypassList() []string {
+	return DefaultDirectBypassDomains()
+}
+
+// IsDirectBypassed 判断域名是否命中直连绕过清单（国内网银/支付、系统更新、OCSP/CRL）。
+func (m *AdScriptManager) IsDirectBypassed(hosts ...string) bool {
+	if m == nil {
+		return false
+	}
+	direct := defaultDirectBypassNormalized()
+	for _, h := range hosts {
+		if MatchDomainInList(h, direct) {
+			return true
+		}
+	}
+	return false
 }
 
 // swapBypassListBoth 与 SwapBypassList 相同，但同时返回「已合并内置敏感域」的新表。
@@ -919,12 +958,15 @@ func (m *AdScriptManager) swapBypassListBoth(domains []string) (prev, cur []stri
 	if m == nil {
 		return []string{}, []string{}
 	}
-	var norm []string
+	var norm, proxyNorm []string
 	if len(domains) == 0 {
 		norm = defaultSensitiveBypassNormalized()
+		proxyNorm = defaultForeignSensitiveBypassNormalized()
 	} else {
 		norm = MergeWithDefaultSensitiveBypass(domains)
+		proxyNorm = MergeWithForeignSensitiveBypass(domains)
 	}
+	m.proxyBypassPtr.Store(&proxyNorm)
 	oldPtr := m.bypassPtr.Swap(&norm)
 	if oldPtr == nil {
 		return []string{}, norm

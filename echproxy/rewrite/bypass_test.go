@@ -121,3 +121,27 @@ func TestDefaultSensitiveBypassDomainsImmutableAndPKICoverage(t *testing.T) {
 		t.Error("mp.weixin.qq.com must NOT be bypassed by DefaultSensitiveBypassDomains")
 	}
 }
+
+func TestDirectBypassSeparatedFromProxyBypass(t *testing.T) {
+	mgr := NewAdScriptManager(AdScriptOptions{
+		NoLocalPAC:    true,
+		NoLocalBypass: true,
+	})
+	for _, host := range []string{"download.windowsupdate.com", "mybank.icbc.com.cn", "www.alipay.com", "crl.apple.com"} {
+		if !mgr.IsDirectBypassed(host) {
+			t.Errorf("expected %q to be in DirectBypassList", host)
+		}
+	}
+	for _, host := range []string{"accounts.google.com", "claude.ai", "pixiv.net"} {
+		if mgr.IsDirectBypassed(host) {
+			t.Errorf("did not expect %q to be in DirectBypassList", host)
+		}
+	}
+	proxyBP := mgr.ProxyBypassList()
+	if MatchDomainInList("download.windowsupdate.com", proxyBP) || MatchDomainInList("icbc.com.cn", proxyBP) {
+		t.Errorf("ProxyBypassList must not contain direct-only domains like windowsupdate.com / icbc.com.cn")
+	}
+	if !MatchDomainInList("accounts.google.com", proxyBP) {
+		t.Errorf("ProxyBypassList should still include foreign auth domain accounts.google.com")
+	}
+}

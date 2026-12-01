@@ -443,13 +443,6 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 		cancel()
 	}
 
-	rewindRequestBody(req)
-	if respDir, errDir := directDo(req, normIPMode); errDir == nil {
-		return respDir, nil
-	} else if IsCertError(errDir) {
-		return nil, errDir
-	}
-
 	if lastErr != nil {
 		return nil, lastErr
 	}
@@ -500,7 +493,9 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 	}
 
 	// 2. 抑制并发风暴（Singleflight / In-Flight 去重）：
-	//    若当前主机名正处于竞速探测中，等待首条探测完成并写入缓存，直接复用获胜模式，避免几十个并发请求同时打满套接字与内存。
+	//    若当前主机名正处于探测中，等待首条探测完成并写入缓存，直接复用获胜模式。
+	//    修复旧版退化 Bug：若首条探测未写入缓存（如首条请求被客户端取消），绝不退化为只跑 FragmentDo，
+	//    而是继续走完整探测链路，防止 ECH/SNI 站点在并发加载时误判失败并落入全局代理。
 	routeFlightMu.Lock()
 	call, inFlight := routeFlights[host]
 	if inFlight {
@@ -508,9 +503,15 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 		select {
 		case <-call.done:
 			if cached, ok := getCachedRoute(host); ok {
-				return doSingleMode(req, cached, normIPMode)
+				resp, err := doSingleMode(req, cached, normIPMode)
+				if err == nil || IsCertError(err) || (req.Context() != nil && req.Context().Err() != nil) {
+					return resp, err
+				}
+				if resp != nil {
+					resp.Body.Close()
+				}
+				rewindRequestBody(req)
 			}
-			return FragmentDo(req, normIPMode)
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
 		}
@@ -526,8 +527,25 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 		}()
 	}
 
-	// 3. 智能路由探测：三路机制依次尝试，绝不半途放弃（Fragment 分片 -> SNI 伪装 -> ECH / 并发竞速）
-	// 第 1 步：优先尝试单连接 TLS/TCP 记录分片（fragment）
+	// 3. 智能路由探测顺序：先 direct 直连 -> 再 fragment 分片 -> 最后 sni & ech 并发竞速
+	// 第 1 步：优先尝试标准直连（direct，3s TCP + 4s TLS 快速失败）
+	respDir, errDir := directDo(req, normIPMode)
+	if errDir == nil {
+		setCachedRoute(host, "direct")
+		return respDir, nil
+	}
+	if respDir != nil {
+		respDir.Body.Close()
+	}
+	if IsCertError(errDir) {
+		return nil, errDir
+	}
+	if req.Context() != nil && req.Context().Err() != nil {
+		return nil, req.Context().Err()
+	}
+
+	// 第 2 步：若直连失败，复原请求体并尝试 TLS/TCP 记录分片（fragment）
+	rewindRequestBody(req)
 	respFrag, errFrag := FragmentDo(req, normIPMode)
 	if errFrag == nil {
 		setCachedRoute(host, "fragment")
@@ -539,22 +557,11 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 	if IsCertError(errFrag) {
 		return nil, errFrag
 	}
-
-	// 第 2 步：若分片失败，立即复原请求体并尝试 SNI 伪装（如 apple.com / microsoft.com）
-	rewindRequestBody(req)
-	respSNI, errSNI := SNIFrontDo(req, normIPMode)
-	if errSNI == nil {
-		setCachedRoute(host, "sni")
-		return respSNI, nil
-	}
-	if respSNI != nil {
-		respSNI.Body.Close()
-	}
-	if IsCertError(errSNI) && !HasCustomSNIServerName(req.Context()) {
-		// 伪装 SNI 触发证书不匹配且未显式指定自定义 SNI，继续尝试 ECH 或并发竞速
+	if req.Context() != nil && req.Context().Err() != nil {
+		return nil, req.Context().Err()
 	}
 
-	// 第 3 步：尝试 ECH 或多路竞速兜底
+	// 第 3 步：若分片也失败，复原请求体并发起 sni & ech 并发竞速
 	rewindRequestBody(req)
 	detected, _ := DetectTransportModeWithStatus(req.Context(), host, normIPMode)
 	modesToRace := []string{"sni", "ech"}
@@ -569,10 +576,7 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 		respRace.Body.Close()
 	}
 
-	if errFrag != nil {
-		return nil, fmt.Errorf("all transport modes failed for %s: fragment: %v, sni: %v, race: %v", host, errFrag, errSNI, errRace)
-	}
-	return nil, errRace
+	return nil, fmt.Errorf("all transport modes failed for %s: direct: %v, fragment: %v, sni/ech race: %v", host, errDir, errFrag, errRace)
 }
 
 func PlainHTTPDo(req *http.Request, ipMode ...string) (*http.Response, error) {
@@ -1048,6 +1052,12 @@ func roundTripUTLS(req *http.Request, ipMode, tag, sniName string, wrapConn func
 	}
 
 	ips = netdial.OrderIPsHealthyFirst(ips)
+	// 单通道最多串行尝试前 3 个健康候选 IP，避免 CDN 域名返回 8~10 个 A 记录时
+	// 在 fragment 阶段耗尽几十秒导致浏览器超时或迟迟无法进入 sni/ech 竞速。
+	const maxUTLSIPAttempts = 3
+	if len(ips) > maxUTLSIPAttempts {
+		ips = ips[:maxUTLSIPAttempts]
+	}
 	shard := utlsH2ShardRR.Add(1) % 2
 	var lastErr error
 	for i, ip := range ips {
@@ -1097,7 +1107,12 @@ func roundTripUTLS(req *http.Request, ipMode, tag, sniName string, wrapConn func
 				err = err1
 			}
 		}
-		netdial.MarkBadIP(ip)
+		// 仅在网络层不可达/超时（TCP 建连失败）时标记坏 IP 并清 DNS 缓存；
+		// TLS 握手拒绝（如伪装 SNI 被源站返回 tls: unrecognized_name / handshake failure）属于通道不兼容，
+		// 绝不应拉黑该 IP 或清空 ipCache 连坐其他通道（fragment / sni / ech）。
+		if isIPUnreachableError(err) {
+			netdial.MarkBadIP(ip)
+		}
 		lastErr = err
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			utlsTransMu.Lock()
@@ -1114,12 +1129,37 @@ func roundTripUTLS(req *http.Request, ipMode, tag, sniName string, wrapConn func
 			utlsTransMu.Unlock()
 		}
 	}
-	if lastErr != nil && !errors.Is(lastErr, context.Canceled) {
+	if lastErr != nil && !errors.Is(lastErr, context.Canceled) && isIPUnreachableError(lastErr) {
 		ipCacheMu.Lock()
 		delete(ipCache, host+"|"+normMode)
 		ipCacheMu.Unlock()
 	}
 	return nil, fmt.Errorf("all IPs failed for %s: %w", host, lastErr)
+}
+
+// isIPUnreachableError 判断错误是否属于 IP/传输层不可达（TCP 建连超时、拒绝、路由不可达），
+// 与 TLS 协议层拒绝（unrecognized_name、handshake failure、alert）严格区分，防止跨通道误拉黑健康 IP。
+func isIPUnreachableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "tls:") || strings.Contains(msg, "handshake failure") || strings.Contains(msg, "unrecognized name") {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	for _, pat := range []string{"dial tcp", "i/o timeout", "connection refused", "network is unreachable", "host is unreachable", "no route to host"} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 // requestTargetPort 取本次请求要连的上游端口，缺省 443。

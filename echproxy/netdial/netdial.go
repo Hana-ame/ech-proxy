@@ -1027,7 +1027,9 @@ func TransportWithIPModeAndCertCheck(mode string, certCheck func(host string, pe
 			if err != nil {
 				return nil, err
 			}
-			rawConn, err := DialContextIPMode(ctx, host, port, norm, DialTimeout)
+			// direct 是智能探测的首选通道，建连与 TLS 握手必须快速失败（3s TCP + 4s TLS），
+			// 遇到 GFW 黑洞或 SNI 静默丢包时立即让位给 fragment 与 sni/ech 竞速，避免拖慢首包或触发超时。
+			rawConn, err := DialContextIPMode(ctx, host, port, norm, 3*time.Second)
 			if err != nil {
 				return nil, err
 			}
@@ -1037,9 +1039,12 @@ func TransportWithIPModeAndCertCheck(mode string, certCheck func(host string, pe
 				MinVersion:         tls.VersionTLS12,
 				NextProtos:         []string{"h2", "http/1.1"},
 			})
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
+			hsCtx, hsCancel := context.WithTimeout(ctx, 4*time.Second)
+			hsErr := tlsConn.HandshakeContext(hsCtx)
+			hsCancel()
+			if hsErr != nil {
 				_ = tlsConn.Close()
-				return nil, err
+				return nil, hsErr
 			}
 			if certCheck != nil {
 				if cerr := certCheck(host, tlsConn.ConnectionState().PeerCertificates); cerr != nil {

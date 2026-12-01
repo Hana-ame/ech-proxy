@@ -279,6 +279,10 @@ func writeInternetSettingsReg(enableProxy bool, proxyServer, proxyBypass, autoCo
 		if err := k.SetStringValue("ProxyServer", proxyServer); err != nil {
 			return fmt.Errorf("set ProxyServer: %w", err)
 		}
+	} else if !enableProxy {
+		// 切换到 PAC 或直连模式时清空残留的旧全局代理地址，防止不解析 PAC 的程序直接读取 ProxyServer 偷跑流量。
+		// 原始值已保存在 SysProxyManager.originalState 中，退出时 Restore 会无损还原。
+		_ = k.DeleteValue("ProxyServer")
 	}
 	if proxyBypass != "" {
 		if err := k.SetStringValue("ProxyOverride", proxyBypass); err != nil {

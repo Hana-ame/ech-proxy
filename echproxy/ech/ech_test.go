@@ -467,3 +467,26 @@ func TestRetryExponentialRespectsContextCancel(t *testing.T) {
 		t.Fatalf("calls = %d, want 1 (cancelled during backoff, no second attempt)", calls)
 	}
 }
+
+func TestIsIPUnreachableErrorExcludesTLSRejections(t *testing.T) {
+	tlsRejections := []error{
+		errors.New("remote error: tls: unrecognized name"),
+		errors.New("remote error: tls: handshake failure"),
+		context.Canceled,
+	}
+	for _, err := range tlsRejections {
+		if isIPUnreachableError(err) {
+			t.Errorf("isIPUnreachableError(%v) = true, want false", err)
+		}
+	}
+	netErrors := []error{
+		errors.New("dial tcp 1.2.3.4:443: i/o timeout"),
+		errors.New("dial tcp 1.2.3.4:443: connect: connection refused"),
+		errors.New("dial tcp 1.2.3.4:443: connect: network is unreachable"),
+	}
+	for _, err := range netErrors {
+		if !isIPUnreachableError(err) {
+			t.Errorf("isIPUnreachableError(%v) = false, want true", err)
+		}
+	}
+}

@@ -1006,3 +1006,49 @@ func TestProxyPACFallbackQueryDoesNotMutateGlobalFallback(t *testing.T) {
 		t.Errorf("GET /proxy.pac?fallback= must NOT mutate the server-wide fallback proxy, got %q", got)
 	}
 }
+
+func TestDirectBypassDomainNeverFallsBackToUpstreamProxy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fallbackHit := false
+	SetFallbackRoundTripper(&mockRoundTripper{
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			fallbackHit = true
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("from-fallback")),
+			}, nil
+		},
+	})
+	defer SetFallbackRoundTripper(nil)
+
+	origRT := roundTripFn
+	defer func() { roundTripFn = origRT }()
+
+	var seenMode string
+	roundTripFn = func(req *http.Request, mode, ipMode string) (*http.Response, error) {
+		seenMode = mode
+		return nil, fmt.Errorf("dial tcp: i/o timeout")
+	}
+
+	adMgr := NewAdScriptManager(AdScriptOptions{NoLocalPAC: true, NoLocalBypass: true})
+	engine := NewEngineWithOptions(EngineOptions{
+		Config:   &config.Config{},
+		AdScript: adMgr,
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "https://download.windowsupdate.com/update.cab", nil)
+	req.Host = "download.windowsupdate.com"
+	engine.ServeHTTP(rec, req)
+
+	if seenMode != "direct" {
+		t.Errorf("expected direct-bypass host to use mode=direct, got %q", seenMode)
+	}
+	if fallbackHit {
+		t.Errorf("direct-bypass host must NEVER fall back to upstream global proxy")
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("expected 502 when direct-bypass fails without fallback, got %d", rec.Code)
+	}
+}

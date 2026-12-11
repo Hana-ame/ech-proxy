@@ -367,7 +367,10 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 			}
 		}
 
-		if err != nil && !isDirectBypassed && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && (c.Request.Context().Err() == nil) {
+		// 仅在 HTTPS 已完整尝试完 direct/fragment/sni/ech 全部通道均失败（IsAllModesFailed），
+		// 或明文 HTTP 直连失败时，才允许转交上游全局代理，防止未穷尽本地通道就误判回退。
+		canFallback := cloudflare_ech.IsAllModesFailed(err) || strings.EqualFold(targetScheme, "http")
+		if err != nil && !isDirectBypassed && canFallback && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && (c.Request.Context().Err() == nil) {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
 				if bodyReplay != nil {
 					c.Request.Body = io.NopCloser(bytes.NewReader(bodyReplay))

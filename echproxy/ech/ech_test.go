@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -488,5 +489,254 @@ func TestIsIPUnreachableErrorExcludesTLSRejections(t *testing.T) {
 		if !isIPUnreachableError(err) {
 			t.Errorf("isIPUnreachableError(%v) = false, want true", err)
 		}
+	}
+}
+
+func stubTransportModeFns(
+	t *testing.T,
+	stagger time.Duration,
+	direct, frag, sni, ech func(*http.Request, string) (*http.Response, error),
+) {
+	t.Helper()
+	origStagger := probeStageStagger
+	origDirect := directDoFn
+	origFrag := fragmentDoFn
+	origSNI := sniFrontDoFn
+	origECH := echDoFn
+
+	probeStageStagger = stagger
+	if direct != nil {
+		directDoFn = direct
+	}
+	if frag != nil {
+		fragmentDoFn = frag
+	}
+	if sni != nil {
+		sniFrontDoFn = sni
+	}
+	if ech != nil {
+		echDoFn = ech
+	}
+	t.Cleanup(func() {
+		probeStageStagger = origStagger
+		directDoFn = origDirect
+		fragmentDoFn = origFrag
+		sniFrontDoFn = origSNI
+		echDoFn = origECH
+	})
+}
+
+func makeOKResponse(req *http.Request, body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     http.Header{"Content-Type": []string{"text/plain"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}
+}
+
+func TestRoundTripExhaustsAllFourModesBeforeAllModesFailedError(t *testing.T) {
+	host := "exhaust-all.example.test"
+	clearCachedRoute(host)
+	defer clearCachedRoute(host)
+
+	var mu sync.Mutex
+	counts := map[string]int{}
+	recordFail := func(mode string) func(*http.Request, string) (*http.Response, error) {
+		return func(req *http.Request, ipMode string) (*http.Response, error) {
+			mu.Lock()
+			counts[mode]++
+			mu.Unlock()
+			return nil, errors.New(mode + " failed")
+		}
+	}
+
+	stubTransportModeFns(
+		t,
+		10*time.Millisecond,
+		recordFail("direct"),
+		recordFail("fragment"),
+		recordFail("sni"),
+		recordFail("ech"),
+	)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+host+"/test", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := RoundTrip(req, "auto", "v4")
+	if resp != nil {
+		resp.Body.Close()
+		t.Fatalf("expected nil response when all modes fail, got %d", resp.StatusCode)
+	}
+	if err == nil {
+		t.Fatal("expected error when all modes fail, got nil")
+	}
+	if !IsAllModesFailed(err) {
+		t.Fatalf("IsAllModesFailed(%v) = false, want true", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, m := range AllTransportModes {
+		if counts[m] != 1 {
+			t.Errorf("mode %q attempted %d times, want 1", m, counts[m])
+		}
+	}
+}
+
+func TestRoundTripStaggeredRaceReachesECHWhenDirectAndFragmentHang(t *testing.T) {
+	host := "stagger-ech.example.test"
+	clearCachedRoute(host)
+	defer clearCachedRoute(host)
+
+	hangUntilCanceled := func(req *http.Request, ipMode string) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+
+	stubTransportModeFns(
+		t,
+		15*time.Millisecond,
+		hangUntilCanceled,
+		hangUntilCanceled,
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("sni rejected")
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return makeOKResponse(req, "via-ech"), nil
+		},
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/page", nil)
+
+	resp, err := RoundTrip(req, "auto", "v4")
+	if err != nil {
+		t.Fatalf("RoundTrip failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "via-ech" {
+		t.Errorf("body = %q, want via-ech", string(body))
+	}
+	if cached, ok := getCachedRoute(host); !ok || cached != "ech" {
+		t.Errorf("cached route = (%q, %v), want (ech, true)", cached, ok)
+	}
+}
+
+func TestRoundTripClearsStaleCachedRouteOnInternalDeadlineExceeded(t *testing.T) {
+	host := "stale-cache.example.test"
+	clearCachedRoute(host)
+	defer clearCachedRoute(host)
+	setCachedRoute(host, "direct")
+
+	var directCalls atomic.Int32
+	stubTransportModeFns(
+		t,
+		10*time.Millisecond,
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			directCalls.Add(1)
+			// 模拟 direct 内部 4s TLS 握手超时（父 req.Context 未超时）
+			return nil, context.DeadlineExceeded
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("fragment failed")
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return makeOKResponse(req, "via-sni"), nil
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("ech failed")
+		},
+	)
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+host+"/", nil)
+	resp, err := RoundTrip(req, "auto", "v4")
+	if err != nil {
+		t.Fatalf("RoundTrip failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "via-sni" {
+		t.Errorf("body = %q, want via-sni", string(body))
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Errorf("directCalls = %d, want 1 (must not retry already-failed cached mode)", got)
+	}
+	if cached, ok := getCachedRoute(host); !ok || cached != "sni" {
+		t.Errorf("cached route = (%q, %v), want (sni, true)", cached, ok)
+	}
+}
+
+func TestRoundTripExplicitSingleModeDoesNotReportAllModesFailed(t *testing.T) {
+	stubTransportModeFns(
+		t,
+		10*time.Millisecond,
+		nil,
+		nil,
+		nil,
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("ech unavailable")
+		},
+	)
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://single-mode.example.test/", nil)
+	resp, err := RoundTrip(req, "ech", "v4")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error for explicit ech mode failure")
+	}
+	if IsAllModesFailed(err) {
+		t.Errorf("explicit single-mode failure must NOT report IsAllModesFailed=true: %v", err)
+	}
+}
+
+func TestRoundTripClientCancelDoesNotReportAllModesFailed(t *testing.T) {
+	host := "cancel-mid-probe.example.test"
+	clearCachedRoute(host)
+	defer clearCachedRoute(host)
+
+	started := make(chan struct{})
+	stubTransportModeFns(
+		t,
+		time.Hour,
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			close(started)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("should not run")
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("should not run")
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("should not run")
+		},
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	resp, err := RoundTrip(req, "auto", "v4")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if IsAllModesFailed(err) {
+		t.Errorf("canceled probe must NOT report IsAllModesFailed=true")
 	}
 }

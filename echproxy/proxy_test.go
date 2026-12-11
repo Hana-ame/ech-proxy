@@ -836,7 +836,17 @@ func TestDirectFailureFallsBackToUpstreamProxy(t *testing.T) {
 	defer func() { roundTripFn = origRT }()
 
 	roundTripFn = func(req *http.Request, mode, ipMode string) (*http.Response, error) {
-		return nil, fmt.Errorf("all IPs failed for %s: read tcp 192.168.1.2:57430->186.2.163.20:443: wsarecv: An existing connection was forcibly closed by the remote host", req.Host)
+		baseErr := fmt.Errorf("all IPs failed for %s: read tcp 192.168.1.2:57430->186.2.163.20:443: wsarecv: An existing connection was forcibly closed by the remote host", req.Host)
+		return nil, &cloudflare_ech.AllModesFailedError{
+			Host:      req.Host,
+			Attempted: cloudflare_ech.AllTransportModes,
+			Errs: map[string]error{
+				"direct":   baseErr,
+				"fragment": baseErr,
+				"sni":      baseErr,
+				"ech":      baseErr,
+			},
+		}
 	}
 
 	engine := gin.New()
@@ -1050,5 +1060,71 @@ func TestDirectBypassDomainNeverFallsBackToUpstreamProxy(t *testing.T) {
 	}
 	if rec.Code != http.StatusBadGateway {
 		t.Errorf("expected 502 when direct-bypass fails without fallback, got %d", rec.Code)
+	}
+}
+
+func TestPartialModeFailureDoesNotFallBackToUpstreamProxy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fallbackHit := false
+	SetFallbackRoundTripper(&mockRoundTripper{
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			fallbackHit = true
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("from-fallback")),
+				Request:    req,
+			}, nil
+		},
+	})
+	defer SetFallbackRoundTripper(nil)
+
+	origRT := roundTripFn
+	defer func() { roundTripFn = origRT }()
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "plain_single_mode_error",
+			err:  fmt.Errorf("single mode ech failed"),
+		},
+		{
+			name: "incomplete_all_modes_error_missing_sni_and_ech",
+			err: &cloudflare_ech.AllModesFailedError{
+				Host:      "partial.example.test",
+				Attempted: []string{"direct", "fragment"},
+				Errs: map[string]error{
+					"direct":   fmt.Errorf("direct timeout"),
+					"fragment": fmt.Errorf("fragment timeout"),
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fallbackHit = false
+			roundTripFn = func(req *http.Request, mode, ipMode string) (*http.Response, error) {
+				return nil, tc.err
+			}
+
+			engine := gin.New()
+			cfg := &config.Config{Upstreams: config.UpstreamMap{}}
+			engine.NoRoute(ProxyHandlerWithConfig(cfg, nil, nil))
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "https://partial.example.test/", nil)
+			req.Host = "partial.example.test"
+			engine.ServeHTTP(rec, req)
+
+			if fallbackHit {
+				t.Errorf("case %s: must NOT fall back to global upstream proxy before exhausting direct/fragment/sni/ech", tc.name)
+			}
+			if rec.Code != http.StatusBadGateway {
+				t.Errorf("case %s: status = %d, want 502", tc.name, rec.Code)
+			}
+		})
 	}
 }

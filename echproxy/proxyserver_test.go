@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	cloudflare_ech "github.com/Hana-ame/ech-proxy/echproxy/ech"
 )
 
 // stubProxyServerRT 把 roundTripFn 换成可断言的桩：记录上游请求的 Host/URL/Referer/传参 mode，
@@ -108,9 +110,19 @@ func TestProxyServerHandlerCORSPreflight(t *testing.T) {
 func TestProxyServerHandlerPostBodyReplayedOnFallback(t *testing.T) {
 	origRT := roundTripFn
 	roundTripFn = func(req *http.Request, mode, ipMode string) (*http.Response, error) {
-		// 直连失败； body 已被消费，验证回退能否重放。
+		// 全部 4 种本地通道均失败；body 已被消费，验证回退能否重放。
 		_, _ = io.ReadAll(req.Body)
-		return nil, errors.New("direct blocked")
+		baseErr := errors.New("all local modes blocked")
+		return nil, &cloudflare_ech.AllModesFailedError{
+			Host:      req.Host,
+			Attempted: cloudflare_ech.AllTransportModes,
+			Errs: map[string]error{
+				"direct":   baseErr,
+				"fragment": baseErr,
+				"sni":      baseErr,
+				"ech":      baseErr,
+			},
+		}
 	}
 	t.Cleanup(func() { roundTripFn = origRT })
 
@@ -246,5 +258,33 @@ func TestServeProxyServerAddr(t *testing.T) {
 	}
 	if _, _, err := ServeProxyServer(ProxyServerOptions{Addr: "127.0.0.1:443"}); err == nil {
 		t.Fatal("443 addr should be refused")
+	}
+}
+
+func TestProxyServerPartialFailureDoesNotFallBackToUpstreamProxy(t *testing.T) {
+	origRT := roundTripFn
+	roundTripFn = func(req *http.Request, mode, ipMode string) (*http.Response, error) {
+		return nil, errors.New("only direct failed")
+	}
+	t.Cleanup(func() { roundTripFn = origRT })
+
+	fallbackHit := false
+	origFB := getFallbackTransport()
+	SetFallbackRoundTripper(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		fallbackHit = true
+		return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+	}))
+	t.Cleanup(func() { SetFallbackRoundTripper(origFB) })
+
+	handler := newProxyServerHandler(ProxyServerOptions{})
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/page?proxy_host=example.com", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if fallbackHit {
+		t.Fatal("proxy-server must NOT fall back to upstream proxy when local modes were not all exhausted")
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
 	}
 }

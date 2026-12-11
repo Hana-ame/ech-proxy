@@ -449,6 +449,322 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 	return nil, fmt.Errorf("all transport modes (%s) failed for %s", strings.Join(modes, ", "), host)
 }
 
+// AllTransportModes 是智能路由必须穷尽的全部 4 种本地传输通道（direct / fragment / sni / ech）。
+var AllTransportModes = []string{"direct", "fragment", "sni", "ech"}
+
+// AllModesFailedError 表示本次请求已完整尝试完 direct / fragment / sni / ech 全部通道且均失败。
+// 仅当返回该错误（且 ExhaustedAllModes() 为 true）时，上层代理才允许回退到全局上游代理（-fallback）。
+type AllModesFailedError struct {
+	Host      string
+	Attempted []string
+	Errs      map[string]error
+}
+
+func (e *AllModesFailedError) Error() string {
+	if e == nil {
+		return "all transport modes failed"
+	}
+	parts := make([]string, 0, len(e.Attempted))
+	for _, m := range e.Attempted {
+		if err, ok := e.Errs[m]; ok && err != nil {
+			parts = append(parts, fmt.Sprintf("%s: %v", m, err))
+		}
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("all transport modes failed for %s", e.Host)
+	}
+	return fmt.Sprintf("all transport modes failed for %s (%s)", e.Host, strings.Join(parts, "; "))
+}
+
+// Unwrap 支持 errors.Is / errors.As 遍历各通道原始错误（如 CertError、context.Canceled）。
+func (e *AllModesFailedError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	out := make([]error, 0, len(e.Attempted))
+	for _, m := range e.Attempted {
+		if err, ok := e.Errs[m]; ok && err != nil {
+			out = append(out, err)
+		}
+	}
+	return out
+}
+
+// ExhaustedAllModes 报告是否确实完整尝试了 direct / fragment / sni / ech 全部 4 种通道。
+func (e *AllModesFailedError) ExhaustedAllModes() bool {
+	if e == nil {
+		return false
+	}
+	seen := make(map[string]bool, len(e.Attempted))
+	for _, m := range e.Attempted {
+		seen[m] = true
+	}
+	for _, reqMode := range AllTransportModes {
+		if !seen[reqMode] {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAllModesFailed 判断错误是否代表「已尝试完 direct/fragment/sni/ech 全部 4 种本地通道且均失败」。
+func IsAllModesFailed(err error) bool {
+	var allErr *AllModesFailedError
+	if !errors.As(err, &allErr) {
+		return false
+	}
+	return allErr.ExhaustedAllModes()
+}
+
+var (
+	probeStageStagger = 500 * time.Millisecond
+
+	directDoFn   = directDo
+	fragmentDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return FragmentDo(req, ipMode) }
+	sniFrontDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return SNIFrontDo(req, ipMode) }
+	echDoFn      = func(req *http.Request, ipMode string) (*http.Response, error) { return Do(req, ipMode) }
+)
+
+func buildAllModesError(host string, modeErrs map[string]error) *AllModesFailedError {
+	attempted := make([]string, 0, len(modeErrs))
+	errsCopy := make(map[string]error, len(modeErrs))
+	for _, m := range AllTransportModes {
+		if err, ok := modeErrs[m]; ok {
+			attempted = append(attempted, m)
+			errsCopy[m] = err
+		}
+	}
+	for m, err := range modeErrs {
+		if _, exists := errsCopy[m]; !exists {
+			attempted = append(attempted, m)
+			errsCopy[m] = err
+		}
+	}
+	return &AllModesFailedError{
+		Host:      host,
+		Attempted: attempted,
+		Errs:      errsCopy,
+	}
+}
+
+// probeAllModes 对尚未尝试过的本地通道执行阶梯并发竞速（direct -> fragment -> sni+ech）：
+//   - 保留 direct 优先（正常站点 0 额外开销），但遇到 GFW 黑洞静默丢包时按 probeStageStagger 阶梯拉起
+//     fragment 与 sni/ech，避免单通道超时耗尽预算导致后续通道根本没机会执行；
+//   - 只要任一通道提前失败，立即触发下一阶段而不空等；
+//   - 只有当 direct / fragment / sni / ech 全部 4 种通道均实际执行并失败时，才返回 *AllModesFailedError。
+func probeAllModes(req *http.Request, normIPMode, host string, alreadyFailed map[string]error) (*http.Response, error) {
+	parentCtx := context.Background()
+	if req != nil && req.Context() != nil {
+		parentCtx = req.Context()
+	}
+
+	modeErrs := make(map[string]error, len(AllTransportModes))
+	for m, err := range alreadyFailed {
+		modeErrs[m] = err
+	}
+
+	rawStages := [][]string{
+		{"direct"},
+		{"fragment"},
+		{"sni", "ech"},
+	}
+	var stages [][]string
+	totalRemaining := 0
+	for _, st := range rawStages {
+		var filtered []string
+		for _, m := range st {
+			if _, failed := modeErrs[m]; !failed {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(filtered) > 0 {
+			stages = append(stages, filtered)
+			totalRemaining += len(filtered)
+		}
+	}
+	if totalRemaining == 0 {
+		allErr := buildAllModesError(host, modeErrs)
+		return nil, allErr
+	}
+
+	bodyBytes, canRace := bufferRaceBody(req)
+	if !canRace {
+		// 请求体不可安全缓冲克隆（>1MB 或未知长度超限）：串行尝试；
+		// 仅在能够完整尝试全部 4 种模式时才返回 AllModesFailedError，否则返回原始错误阻止误转全局代理。
+		replayable := req.GetBody != nil
+		var lastErr error
+		triedCount := 0
+		for _, st := range stages {
+			for _, m := range st {
+				if triedCount > 0 && !replayable {
+					if lastErr != nil {
+						return nil, lastErr
+					}
+					return nil, fmt.Errorf("non-replayable body aborted mode probing for %s", host)
+				}
+				rewindRequestBody(req)
+				resp, err := doSingleMode(req, m, normIPMode)
+				triedCount++
+				if err == nil && resp != nil {
+					setCachedRoute(host, m)
+					return resp, nil
+				}
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if err == nil {
+					err = fmt.Errorf("%s returned nil response", m)
+				}
+				if ctxErr := parentCtx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				modeErrs[m] = err
+				lastErr = err
+			}
+		}
+		allErr := buildAllModesError(host, modeErrs)
+		if allErr.ExhaustedAllModes() {
+			return nil, allErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("transport mode probing incomplete for %s", host)
+	}
+
+	racers := make(map[string]context.CancelFunc, totalRemaining)
+	resCh := make(chan raceResult, totalRemaining)
+	nextStage := 0
+	inFlight := 0
+
+	launchStage := func() {
+		if nextStage >= len(stages) {
+			return
+		}
+		for _, mode := range stages[nextStage] {
+			ctx, cancel := context.WithCancel(parentCtx)
+			racers[mode] = cancel
+			cloneReq := cloneRequestForRace(req, ctx, bodyBytes)
+			callFn := modeHandler(mode)
+			inFlight++
+			go func(m string, r *http.Request, fn func(*http.Request, string) (*http.Response, error)) {
+				resp, err := fn(r, normIPMode)
+				if err == nil && resp == nil {
+					err = fmt.Errorf("%s returned nil response", m)
+				}
+				resCh <- raceResult{mode: m, resp: resp, err: err}
+			}(mode, cloneReq, callFn)
+		}
+		nextStage++
+	}
+
+	launchStage()
+
+	var staggerTimer *time.Timer
+	var staggerCh <-chan time.Time
+	resetStagger := func() {
+		if nextStage >= len(stages) {
+			if staggerTimer != nil {
+				staggerTimer.Stop()
+			}
+			staggerCh = nil
+			return
+		}
+		d := probeStageStagger
+		if d <= 0 {
+			d = time.Millisecond
+		}
+		if staggerTimer == nil {
+			staggerTimer = time.NewTimer(d)
+		} else {
+			if !staggerTimer.Stop() {
+				select {
+				case <-staggerTimer.C:
+				default:
+				}
+			}
+			staggerTimer.Reset(d)
+		}
+		staggerCh = staggerTimer.C
+	}
+	resetStagger()
+	defer func() {
+		if staggerTimer != nil {
+			staggerTimer.Stop()
+		}
+	}()
+
+	for inFlight > 0 || nextStage < len(stages) {
+		select {
+		case <-parentCtx.Done():
+			for _, cancel := range racers {
+				cancel()
+			}
+			if inFlight > 0 {
+				go func(rem int) {
+					for i := 0; i < rem; i++ {
+						r := <-resCh
+						if r.resp != nil && r.resp.Body != nil {
+							_ = r.resp.Body.Close()
+						}
+					}
+				}(inFlight)
+			}
+			return nil, parentCtx.Err()
+
+		case <-staggerCh:
+			launchStage()
+			resetStagger()
+
+		case res := <-resCh:
+			inFlight--
+			if res.err == nil && res.resp != nil {
+				winnerCancel := racers[res.mode]
+				delete(racers, res.mode)
+				for _, cancel := range racers {
+					cancel()
+				}
+				if winnerCancel != nil {
+					if res.resp.Body != nil {
+						res.resp.Body = &bodyCloseNotifier{
+							ReadCloser: res.resp.Body,
+							onClose:    winnerCancel,
+						}
+					} else {
+						winnerCancel()
+					}
+				}
+				if inFlight > 0 {
+					go func(rem int) {
+						for i := 0; i < rem; i++ {
+							r := <-resCh
+							if r.resp != nil && r.resp.Body != nil {
+								_ = r.resp.Body.Close()
+							}
+						}
+					}(inFlight)
+				}
+				setCachedRoute(host, res.mode)
+				return res.resp, nil
+			}
+			if res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+			modeErrs[res.mode] = res.err
+			// 当前阶段所有分支都已失败：无需空等阶梯定时器，立刻推进下一阶段。
+			if inFlight == 0 && nextStage < len(stages) {
+				launchStage()
+				resetStagger()
+			}
+		}
+	}
+
+	for _, cancel := range racers {
+		cancel()
+	}
+	return nil, buildAllModesError(host, modeErrs)
+}
+
 // RoundTrip 统一调度上游请求通道（供 PAC 方案、443 方案、8443 方案共同复用），并在所有 HTTPS 路径核对上游证书。
 func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 	normIPMode := resolveEffectiveIPMode(ipMode)
@@ -460,19 +776,20 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 
 	trimmedMode := strings.ToLower(strings.TrimSpace(mode))
 	if trimmedMode == "direct" {
-		return directDo(req, normIPMode)
+		return directDoFn(req, normIPMode)
 	}
 	if trimmedMode == "fragment" || trimmedMode == "bypass" || trimmedMode == "gfw" {
-		return FragmentDo(req, normIPMode)
+		return fragmentDoFn(req, normIPMode)
 	}
 	if trimmedMode == "sni" {
-		return SNIFrontDo(req, normIPMode)
+		return sniFrontDoFn(req, normIPMode)
 	}
 	if trimmedMode == "ech" {
-		return Do(req, normIPMode)
+		return echDoFn(req, normIPMode)
 	}
 
 	host := extractRequestHost(req)
+	alreadyFailed := make(map[string]error, len(AllTransportModes))
 
 	// 1. 若当前域名已有命中的历史成功路由缓存，直接使用该模式，零并发开销
 	if cached, ok := getCachedRoute(host); ok {
@@ -483,19 +800,19 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 		if resp != nil {
 			resp.Body.Close()
 		}
-		if IsCertError(err) {
-			return nil, err
+		if req.Context() != nil && req.Context().Err() != nil {
+			return nil, req.Context().Err()
 		}
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			clearCachedRoute(host)
-		}
+		// 只要不是客户端主动取消/超时，即清除失效路由缓存并记录该模式已失败，
+		// 避免内部 4s/5s 握手超时（context.DeadlineExceeded）导致死缓存残留及重复试探。
+		clearCachedRoute(host)
+		alreadyFailed[cached] = err
 		rewindRequestBody(req)
 	}
 
 	// 2. 抑制并发风暴（Singleflight / In-Flight 去重）：
 	//    若当前主机名正处于探测中，等待首条探测完成并写入缓存，直接复用获胜模式。
-	//    修复旧版退化 Bug：若首条探测未写入缓存（如首条请求被客户端取消），绝不退化为只跑 FragmentDo，
-	//    而是继续走完整探测链路，防止 ECH/SNI 站点在并发加载时误判失败并落入全局代理。
+	//    若首条探测未写入缓存或复用失败，继续走完整 4 模式探测，绝不跳过任何通道直接落入全局代理。
 	routeFlightMu.Lock()
 	call, inFlight := routeFlights[host]
 	if inFlight {
@@ -503,14 +820,21 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 		select {
 		case <-call.done:
 			if cached, ok := getCachedRoute(host); ok {
-				resp, err := doSingleMode(req, cached, normIPMode)
-				if err == nil || IsCertError(err) || (req.Context() != nil && req.Context().Err() != nil) {
-					return resp, err
+				if _, tried := alreadyFailed[cached]; !tried {
+					resp, err := doSingleMode(req, cached, normIPMode)
+					if err == nil {
+						return resp, nil
+					}
+					if resp != nil {
+						resp.Body.Close()
+					}
+					if req.Context() != nil && req.Context().Err() != nil {
+						return nil, req.Context().Err()
+					}
+					clearCachedRoute(host)
+					alreadyFailed[cached] = err
+					rewindRequestBody(req)
 				}
-				if resp != nil {
-					resp.Body.Close()
-				}
-				rewindRequestBody(req)
 			}
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
@@ -527,56 +851,9 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 		}()
 	}
 
-	// 3. 智能路由探测顺序：先 direct 直连 -> 再 fragment 分片 -> 最后 sni & ech 并发竞速
-	// 第 1 步：优先尝试标准直连（direct，3s TCP + 4s TLS 快速失败）
-	respDir, errDir := directDo(req, normIPMode)
-	if errDir == nil {
-		setCachedRoute(host, "direct")
-		return respDir, nil
-	}
-	if respDir != nil {
-		respDir.Body.Close()
-	}
-	if IsCertError(errDir) {
-		return nil, errDir
-	}
-	if req.Context() != nil && req.Context().Err() != nil {
-		return nil, req.Context().Err()
-	}
-
-	// 第 2 步：若直连失败，复原请求体并尝试 TLS/TCP 记录分片（fragment）
-	rewindRequestBody(req)
-	respFrag, errFrag := FragmentDo(req, normIPMode)
-	if errFrag == nil {
-		setCachedRoute(host, "fragment")
-		return respFrag, nil
-	}
-	if respFrag != nil {
-		respFrag.Body.Close()
-	}
-	if IsCertError(errFrag) {
-		return nil, errFrag
-	}
-	if req.Context() != nil && req.Context().Err() != nil {
-		return nil, req.Context().Err()
-	}
-
-	// 第 3 步：若分片也失败，复原请求体并发起 sni & ech 并发竞速
-	rewindRequestBody(req)
-	detected, _ := DetectTransportModeWithStatus(req.Context(), host, normIPMode)
-	modesToRace := []string{"sni", "ech"}
-	if detected == "ech" {
-		modesToRace = []string{"ech", "sni"}
-	}
-	respRace, errRace := raceModes(req, modesToRace, normIPMode, host)
-	if errRace == nil && respRace != nil {
-		return respRace, nil
-	}
-	if respRace != nil {
-		respRace.Body.Close()
-	}
-
-	return nil, fmt.Errorf("all transport modes failed for %s: direct: %v, fragment: %v, sni/ech race: %v", host, errDir, errFrag, errRace)
+	// 3. 完整穷尽所有剩余本地传输通道（direct / fragment / sni / ech），
+	//    全部失败时返回 *AllModesFailedError，供上层确认后再决定是否回退全局代理。
+	return probeAllModes(req, normIPMode, host, alreadyFailed)
 }
 
 func PlainHTTPDo(req *http.Request, ipMode ...string) (*http.Response, error) {
@@ -639,17 +916,21 @@ func directDo(req *http.Request, ipMode string) (*http.Response, error) {
 	return directClientFor(resolveEffectiveIPMode(ipMode), allowBad).Do(req)
 }
 
-func doSingleMode(req *http.Request, mode, ipMode string) (*http.Response, error) {
+func modeHandler(mode string) func(*http.Request, string) (*http.Response, error) {
 	switch mode {
 	case "sni":
-		return SNIFrontDo(req, ipMode)
+		return sniFrontDoFn
 	case "fragment", "bypass", "gfw":
-		return FragmentDo(req, ipMode)
+		return fragmentDoFn
 	case "direct":
-		return directDo(req, ipMode)
+		return directDoFn
 	default:
-		return Do(req, ipMode)
+		return echDoFn
 	}
+}
+
+func doSingleMode(req *http.Request, mode, ipMode string) (*http.Response, error) {
+	return modeHandler(mode)(req, ipMode)
 }
 
 type ipCacheEntry struct {

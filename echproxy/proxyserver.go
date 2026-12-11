@@ -280,7 +280,8 @@ func newProxyServerHandler(opts ProxyServerOptions) http.Handler {
 		}
 		// 直连/分片/SNI/ECH 全失败时无感逃逸到上游兜底代理（与 PAC 主线同一规则、同一开关）。
 		// 重放 body：用缓冲的 bodyReplay 克隆一份新请求，绝不复用已消费完 body 的 upReq。
-		if err != nil && !isDirectBypassed && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && !isClientGone(r) {
+		canFallback := cloudflare_ech.IsAllModesFailed(err) || strings.EqualFold(scheme, "http")
+		if err != nil && !isDirectBypassed && canFallback && !cloudflare_ech.IsCertError(err) && !errors.Is(err, context.Canceled) && !isClientGone(r) {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
 				fbReq := upReq.Clone(reqCtx)
 				attachReplayBody(fbReq, bodyReplay)

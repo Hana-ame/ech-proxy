@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -738,5 +739,40 @@ func TestRoundTripClientCancelDoesNotReportAllModesFailed(t *testing.T) {
 	}
 	if IsAllModesFailed(err) {
 		t.Errorf("canceled probe must NOT report IsAllModesFailed=true")
+	}
+}
+
+func TestRoundTripDNSResolveFailureDoesNotReportAllModesFailed(t *testing.T) {
+	host := "dns-fail.example.test"
+	clearCachedRoute(host)
+	defer clearCachedRoute(host)
+
+	stubTransportModeFns(
+		t,
+		10*time.Millisecond,
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, fmt.Errorf("%w: no v4 record for %s", ErrDNSResolveFailed, host)
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, fmt.Errorf("%w: no v4 record for %s", ErrDNSResolveFailed, host)
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, fmt.Errorf("%w: no v4 record for %s", ErrDNSResolveFailed, host)
+		},
+		func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("ech unavailable")
+		},
+	)
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+host+"/test", nil)
+	resp, err := RoundTrip(req, "auto", "v4")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error when DNS fails, got nil")
+	}
+	if IsAllModesFailed(err) {
+		t.Fatalf("DNS resolve failure must NOT report IsAllModesFailed=true (would leak to fallback proxy): %v", err)
 	}
 }

@@ -452,6 +452,10 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 // AllTransportModes 是智能路由必须穷尽的全部 4 种本地传输通道（direct / fragment / sni / ech）。
 var AllTransportModes = []string{"direct", "fragment", "sni", "ech"}
 
+// ErrDNSResolveFailed 表示通道在 DoH/DNS 解析阶段即已失败，根本未进入 TCP/TLS 拨号。
+// 出现该错误时 ExhaustedAllModes() 必须返回 false，防止未真正尝试传输通道就直接漏入全局代理。
+var ErrDNSResolveFailed = errors.New("dns resolve failed")
+
 // AllModesFailedError 表示本次请求已完整尝试完 direct / fragment / sni / ech 全部通道且均失败。
 // 仅当返回该错误（且 ExhaustedAllModes() 为 true）时，上层代理才允许回退到全局上游代理（-fallback）。
 type AllModesFailedError struct {
@@ -491,6 +495,7 @@ func (e *AllModesFailedError) Unwrap() []error {
 }
 
 // ExhaustedAllModes 报告是否确实完整尝试了 direct / fragment / sni / ech 全部 4 种通道。
+// 若任一通道仅在 DNS/DoH 解析阶段失败（未实际发起传输层拨号），返回 false 阻止误回退全局代理。
 func (e *AllModesFailedError) ExhaustedAllModes() bool {
 	if e == nil {
 		return false
@@ -501,6 +506,9 @@ func (e *AllModesFailedError) ExhaustedAllModes() bool {
 	}
 	for _, reqMode := range AllTransportModes {
 		if !seen[reqMode] {
+			return false
+		}
+		if errors.Is(e.Errs[reqMode], ErrDNSResolveFailed) {
 			return false
 		}
 	}
@@ -1121,9 +1129,9 @@ func doResolveHostIPs(ctx context.Context, host, normMode, cacheKey string) ([]s
 			ips = fallbackIPs
 		} else {
 			if normMode != "dual" {
-				return nil, fmt.Errorf("no %s record for %s", normMode, host)
+				return nil, fmt.Errorf("%w: no %s record for %s", ErrDNSResolveFailed, normMode, host)
 			}
-			return nil, fmt.Errorf("no A/AAAA record for %s", host)
+			return nil, fmt.Errorf("%w: no A/AAAA record for %s", ErrDNSResolveFailed, host)
 		}
 	}
 
@@ -1507,5 +1515,18 @@ func SNIFrontDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 			customSNI = v
 		}
 	}
-	return roundTripUTLS(req, mode, "sni", customSNI, nil)
+	resp, err := roundTripUTLS(req, mode, "sni", customSNI, nil)
+	if err == nil || customSNI != "" || IsCertError(err) ||
+		errors.Is(err, ErrDNSResolveFailed) || errors.Is(err, context.Canceled) ||
+		(req != nil && req.Context() != nil && req.Context().Err() != nil) {
+		return resp, err
+	}
+	// 默认伪装 SNI 被源站拒绝时，若请求体可重放，补试一次无 SNI（"none"）握手再判定 sni 通道失败。
+	if req != nil && (req.Body == nil || req.Body == http.NoBody || req.GetBody != nil) {
+		rewindRequestBody(req)
+		if resp2, err2 := roundTripUTLS(req, mode, "sni", "none", nil); err2 == nil {
+			return resp2, nil
+		}
+	}
+	return nil, err
 }

@@ -502,8 +502,10 @@ func stubTransportModeFns(
 	origStagger := probeStageStagger
 	origDirect := directDoFn
 	origFrag := fragmentDoFn
-	origSNI := sniFrontDoFn
+	origECHSelf := echSelfDoFn
 	origECH := echDoFn
+	origSNINone := sniNoneDoFn
+	origSNI := sniFrontDoFn
 
 	probeStageStagger = stagger
 	if direct != nil {
@@ -513,17 +515,25 @@ func stubTransportModeFns(
 		fragmentDoFn = frag
 	}
 	if sni != nil {
+		sniNoneDoFn = func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("sni-none failed")
+		}
 		sniFrontDoFn = sni
 	}
 	if ech != nil {
+		echSelfDoFn = func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("ech-self failed")
+		}
 		echDoFn = ech
 	}
 	t.Cleanup(func() {
 		probeStageStagger = origStagger
 		directDoFn = origDirect
 		fragmentDoFn = origFrag
-		sniFrontDoFn = origSNI
+		echSelfDoFn = origECHSelf
 		echDoFn = origECH
+		sniNoneDoFn = origSNINone
+		sniFrontDoFn = origSNI
 	})
 }
 
@@ -558,9 +568,11 @@ func TestRoundTripExhaustsAllFourModesBeforeAllModesFailedError(t *testing.T) {
 		10*time.Millisecond,
 		recordFail("direct"),
 		recordFail("fragment"),
-		recordFail("sni"),
-		recordFail("ech"),
+		recordFail("sni-front"),
+		recordFail("ech-cf"),
 	)
+	echSelfDoFn = recordFail("ech-self")
+	sniNoneDoFn = recordFail("sni-none")
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+host+"/test", nil)
 	if err != nil {
@@ -623,8 +635,8 @@ func TestRoundTripStaggeredRaceReachesECHWhenDirectAndFragmentHang(t *testing.T)
 	if string(body) != "via-ech" {
 		t.Errorf("body = %q, want via-ech", string(body))
 	}
-	if cached, ok := getCachedRoute(host); !ok || cached != "ech" {
-		t.Errorf("cached route = (%q, %v), want (ech, true)", cached, ok)
+	if cached, ok := getCachedRoute(host); !ok || cached != "ech-cf" {
+		t.Errorf("cached route = (%q, %v), want (ech-cf, true)", cached, ok)
 	}
 }
 
@@ -667,8 +679,8 @@ func TestRoundTripClearsStaleCachedRouteOnInternalDeadlineExceeded(t *testing.T)
 	if got := directCalls.Load(); got != 1 {
 		t.Errorf("directCalls = %d, want 1 (must not retry already-failed cached mode)", got)
 	}
-	if cached, ok := getCachedRoute(host); !ok || cached != "sni" {
-		t.Errorf("cached route = (%q, %v), want (sni, true)", cached, ok)
+	if cached, ok := getCachedRoute(host); !ok || cached != "sni-front" {
+		t.Errorf("cached route = (%q, %v), want (sni-front, true)", cached, ok)
 	}
 }
 

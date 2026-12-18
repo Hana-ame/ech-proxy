@@ -10,6 +10,7 @@ package cloudflare_ech
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
@@ -649,8 +650,9 @@ func newTransport(echConfig []byte, ipMode string, force bool) *http2.Transport 
 				hsCancel()
 				if hsErr != nil {
 					rawConn.Close()
-					// 晚高峰丢包/超时导致的握手失败拉黑该 IP 并允许重试轮换到下一个健康 IP，不再直接永久中止。
-					if remoteIP != "" {
+					// 仅在网络层不可达/超时时拉黑该 IP 并轮换；tls: handshake failure、alert 等
+					// TLS 协议层拒绝属于通道/配置不兼容，绝不能拉黑健康 CF IP 连坐其他站点。
+					if remoteIP != "" && isIPUnreachableError(hsErr) {
 						netdial.MarkBadIP(remoteIP)
 					}
 					if IsCertError(hsErr) {
@@ -867,6 +869,145 @@ func Do(req *http.Request, ipMode ...string) (*http.Response, error) {
 		return nil, errors.Join(err, fmt.Errorf("ech h3 fallback: %w", h3Err))
 	}
 	return nil, err
+}
+
+// fetchTargetECHConfig 查询目标域名自身的 HTTPS RR (type=65) ech= 配置并复用 cache。
+// 不使用 fetchECHConfig 的 8 次指数退避，避免目标站未发布 ECH 时阻塞竞速或滞留后台协程。
+func fetchTargetECHConfig(ctx context.Context, host string) ([]byte, error) {
+	host = netdial.CleanHost(host)
+	cacheMu.Lock()
+	if e, ok := cache[host]; ok && time.Now().Before(e.expiry) {
+		cfg := e.config
+		cacheMu.Unlock()
+		return cfg, nil
+	}
+	cacheMu.Unlock()
+	qCtx, cancel := context.WithTimeout(ctx, dohTimeout)
+	defer cancel()
+	return fetchECHConfigOnce(qCtx, host)
+}
+
+// ECHSelfDo 读取目标域名自身的 HTTPS RR (type=65) ech= 配置，直连目标 IP，
+// 使用 utls.HelloGolang 指纹发起 ECH 握手（外层 SNI 由 ECHConfig 的 public_name 自动填充，
+// 内层 SNI 为真实域名 host），并支持 H2/H1.1 回退与证书校验。
+func ECHSelfDo(req *http.Request, ipMode ...string) (*http.Response, error) {
+	mode := ""
+	if len(ipMode) > 0 {
+		mode = ipMode[0]
+	}
+	normMode := resolveEffectiveIPMode(mode)
+	host := extractRequestHost(req)
+	port := requestTargetPort(req)
+	force := allowBadCert(req.Context())
+
+	echCfg, err := fetchTargetECHConfig(req.Context(), host)
+	if err != nil {
+		return nil, fmt.Errorf("ech-self config for %s: %w", host, err)
+	}
+	ips, err := ResolveHostIPsByMode(req.Context(), host, normMode)
+	if err != nil {
+		return nil, err
+	}
+	ips = netdial.OrderIPsHealthyFirst(ips)
+	const maxSelfECHIPAttempts = 3
+	if len(ips) > maxSelfECHIPAttempts {
+		ips = ips[:maxSelfECHIPAttempts]
+	}
+	cfgHash := sha256.Sum256(echCfg)
+	cfgTag := hex.EncodeToString(cfgHash[:4])
+	shard := utlsH2ShardRR.Add(1) % 2
+	var lastErr error
+	for i, ip := range ips {
+		if req.Context() != nil && req.Context().Err() != nil {
+			return nil, req.Context().Err()
+		}
+		if i > 0 {
+			rewindRequestBody(req)
+		}
+		cacheKey := fmt.Sprintf("ech-self|%s|%s|%s|%s|%d", ip, host, port, cfgTag, shard)
+		if force {
+			cacheKey += "|force"
+		}
+		dialFn := func(ctx context.Context, nextProtos []string) (*utls.UConn, error) {
+			if force {
+				ctx = WithAllowBadCert(ctx)
+			}
+			rawConn, derr := (&net.Dialer{
+				Timeout:   3500 * time.Millisecond,
+				KeepAlive: 30 * time.Second,
+			}).DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
+			if derr != nil {
+				return nil, derr
+			}
+			// ServerName 传真实域名 host，utls 配合 EncryptedClientHelloConfigList 会将
+			// 外层 ClientHello SNI 设为配置里的 public_name、内层加密 SNI 设为 host。
+			uCfg := &utls.Config{
+				ServerName:                     host,
+				EncryptedClientHelloConfigList: echCfg,
+				MinVersion:                     tls.VersionTLS13,
+				NextProtos:                     nextProtos,
+				InsecureSkipVerify:             true,
+			}
+			uConn := utls.UClient(rawConn, uCfg, utls.HelloGolang)
+			hsCtx, hsCancel := context.WithTimeout(ctx, 5*time.Second)
+			hsErr := uConn.HandshakeContext(hsCtx)
+			hsCancel()
+			if hsErr != nil {
+				rawConn.Close()
+				return nil, hsErr
+			}
+			if cerr := validateUpstreamCert(ctx, host, uConn.ConnectionState().PeerCertificates); cerr != nil {
+				rawConn.Close()
+				return nil, cerr
+			}
+			return uConn, nil
+		}
+		resp, err := getUTLSH2Transport(cacheKey, dialFn).RoundTrip(req)
+		if err == nil {
+			netdial.ClearBadIP(ip)
+			return resp, nil
+		}
+		if IsCertError(err) {
+			return nil, err
+		}
+		if errors.Is(err, context.Canceled) || (req.Context() != nil && errors.Is(req.Context().Err(), context.Canceled)) {
+			return nil, err
+		}
+		if strings.Contains(err.Error(), "not h2") {
+			rewindRequestBody(req)
+			if resp1, err1 := getUTLSH1Client(cacheKey, dialFn).Do(req); err1 == nil {
+				netdial.ClearBadIP(ip)
+				return resp1, nil
+			} else {
+				if IsCertError(err1) {
+					return nil, err1
+				}
+				if errors.Is(err1, context.Canceled) || (req.Context() != nil && errors.Is(req.Context().Err(), context.Canceled)) {
+					return nil, err1
+				}
+				err = err1
+			}
+		}
+		if isIPUnreachableError(err) {
+			netdial.MarkBadIP(ip)
+		}
+		lastErr = err
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			utlsTransMu.Lock()
+			if old, ok := utlsH2Trans[cacheKey]; ok {
+				old.tr.CloseIdleConnections()
+				delete(utlsH2Trans, cacheKey)
+			}
+			if oldClient, ok := utlsH1Clients[cacheKey]; ok {
+				if oldTr, okTr := oldClient.client.Transport.(*http.Transport); okTr {
+					oldTr.CloseIdleConnections()
+				}
+				delete(utlsH1Clients, cacheKey)
+			}
+			utlsTransMu.Unlock()
+		}
+	}
+	return nil, fmt.Errorf("ech-self all IPs failed for %s: %w", host, lastErr)
 }
 
 // InitDefault 初始化全局默认 ECH 客户端并启动后台定期刷新协程。

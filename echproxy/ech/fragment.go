@@ -6,7 +6,12 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 )
+
+// fragmentSplitDelay 控制在 SNI 切分点前后两次发包之间插入的毫秒级间隔，
+// 防止内核发送缓冲或 TSO/GSO 将连续 Write 重新合并成单个 TCP 包。
+var fragmentSplitDelay = 8 * time.Millisecond
 
 type tlsFragmentConn struct {
 	net.Conn
@@ -161,11 +166,13 @@ func splitClientHelloAtSNI(pkt []byte) [][]byte {
 		return [][]byte{pkt}
 	}
 	recLen := int(pkt[3])<<8 | int(pkt[4])
-	if 5+recLen != len(pkt) || recLen <= 16 {
+	if recLen <= 16 || 5+recLen > len(pkt) {
 		return [][]byte{pkt}
 	}
 	verMajor, verMinor := pkt[1], pkt[2]
-	payload := pkt[5:]
+	recEnd := 5 + recLen
+	payload := pkt[5:recEnd]
+	trailing := pkt[recEnd:]
 	splitOff := findSNISplitOffset(payload)
 	if splitOff <= 0 || splitOff >= len(payload) {
 		splitOff = len(payload) / 2
@@ -178,9 +185,13 @@ func splitClientHelloAtSNI(pkt []byte) [][]byte {
 		copy(rec[5:], chunk)
 		return rec
 	}
+	second := makeRec(payload[splitOff:])
+	if len(trailing) > 0 {
+		second = append(second, trailing...)
+	}
 	return [][]byte{
 		makeRec(payload[:splitOff]),
-		makeRec(payload[splitOff:]),
+		second,
 	}
 }
 
@@ -210,7 +221,10 @@ func (fc *tlsFragmentConn) Write(b []byte) (int, error) {
 	if !isFirst || len(b) <= 5 || b[0] != 0x16 {
 		return fc.Conn.Write(b)
 	}
-	for _, rec := range splitClientHelloAtSNI(b) {
+	for i, rec := range splitClientHelloAtSNI(b) {
+		if i > 0 && fragmentSplitDelay > 0 {
+			time.Sleep(fragmentSplitDelay)
+		}
 		if err := writeInSegments(fc.Conn, rec, fc.maxFragSize); err != nil {
 			return 0, err
 		}
@@ -234,6 +248,9 @@ func (tc *tcpFragmentConn) Write(b []byte) (int, error) {
 	}
 	if err := writeInSegments(tc.Conn, b[:splitOff], tc.maxSegSize); err != nil {
 		return 0, err
+	}
+	if fragmentSplitDelay > 0 {
+		time.Sleep(fragmentSplitDelay)
 	}
 	if err := writeInSegments(tc.Conn, b[splitOff:], tc.maxSegSize); err != nil {
 		return 0, err

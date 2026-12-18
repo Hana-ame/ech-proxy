@@ -152,7 +152,7 @@ func newECHHTTP3Client(echConfig []byte, ipMode string, force bool) *http.Client
 				if IsCertError(qErr) {
 					return nil, qErr
 				}
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && isIPUnreachableError(qErr) {
 					netdial.MarkBadIP(ip)
 				}
 				lastErr = qErr

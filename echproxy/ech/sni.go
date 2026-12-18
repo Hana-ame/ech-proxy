@@ -449,8 +449,9 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 	return nil, fmt.Errorf("all transport modes (%s) failed for %s", strings.Join(modes, ", "), host)
 }
 
-// AllTransportModes 是智能路由必须穷尽的全部 4 种本地传输通道（direct / fragment / sni / ech）。
-var AllTransportModes = []string{"direct", "fragment", "sni", "ech"}
+// AllTransportModes 是智能路由必须穷尽的全部本地传输通道：
+// direct / fragment，以及 4 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
+var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "sni-none", "sni-front"}
 
 // ErrDNSResolveFailed 表示通道在 DoH/DNS 解析阶段即已失败，根本未进入 TCP/TLS 拨号。
 // 出现该错误时 ExhaustedAllModes() 必须返回 false，防止未真正尝试传输通道就直接漏入全局代理。
@@ -529,8 +530,10 @@ var (
 
 	directDoFn   = directDo
 	fragmentDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return FragmentDo(req, ipMode) }
-	sniFrontDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return SNIFrontDo(req, ipMode) }
+	echSelfDoFn  = func(req *http.Request, ipMode string) (*http.Response, error) { return ECHSelfDo(req, ipMode) }
 	echDoFn      = func(req *http.Request, ipMode string) (*http.Response, error) { return Do(req, ipMode) }
+	sniNoneDoFn  = func(req *http.Request, ipMode string) (*http.Response, error) { return SNINoneDo(req, ipMode) }
+	sniFrontDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return SNIFrontDo(req, ipMode) }
 )
 
 func buildAllModesError(host string, modeErrs map[string]error) *AllModesFailedError {
@@ -574,7 +577,7 @@ func probeAllModes(req *http.Request, normIPMode, host string, alreadyFailed map
 	rawStages := [][]string{
 		{"direct"},
 		{"fragment"},
-		{"sni", "ech"},
+		{"ech-self", "ech-cf", "sni-none", "sni-front"},
 	}
 	var stages [][]string
 	totalRemaining := 0
@@ -789,11 +792,17 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 	if trimmedMode == "fragment" || trimmedMode == "bypass" || trimmedMode == "gfw" {
 		return fragmentDoFn(req, normIPMode)
 	}
-	if trimmedMode == "sni" {
+	if trimmedMode == "sni" || trimmedMode == "sni-front" {
 		return sniFrontDoFn(req, normIPMode)
 	}
-	if trimmedMode == "ech" {
+	if trimmedMode == "sni-none" {
+		return sniNoneDoFn(req, normIPMode)
+	}
+	if trimmedMode == "ech" || trimmedMode == "ech-cf" {
 		return echDoFn(req, normIPMode)
+	}
+	if trimmedMode == "ech-self" {
+		return echSelfDoFn(req, normIPMode)
 	}
 
 	host := extractRequestHost(req)
@@ -926,8 +935,12 @@ func directDo(req *http.Request, ipMode string) (*http.Response, error) {
 
 func modeHandler(mode string) func(*http.Request, string) (*http.Response, error) {
 	switch mode {
-	case "sni":
+	case "sni", "sni-front":
 		return sniFrontDoFn
+	case "sni-none":
+		return sniNoneDoFn
+	case "ech-self":
+		return echSelfDoFn
 	case "fragment", "bypass", "gfw":
 		return fragmentDoFn
 	case "direct":
@@ -1504,6 +1517,14 @@ func DialRawTLS(ctx context.Context, host, ipMode string) (net.Conn, error) {
 	return nil, lastErr
 }
 
+func SNINoneDo(req *http.Request, ipMode ...string) (*http.Response, error) {
+	mode := ""
+	if len(ipMode) > 0 {
+		mode = ipMode[0]
+	}
+	return roundTripUTLS(req, mode, "sni-none", "none", nil)
+}
+
 func SNIFrontDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 	mode := ""
 	if len(ipMode) > 0 {
@@ -1515,18 +1536,5 @@ func SNIFrontDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 			customSNI = v
 		}
 	}
-	resp, err := roundTripUTLS(req, mode, "sni", customSNI, nil)
-	if err == nil || customSNI != "" || IsCertError(err) ||
-		errors.Is(err, ErrDNSResolveFailed) || errors.Is(err, context.Canceled) ||
-		(req != nil && req.Context() != nil && req.Context().Err() != nil) {
-		return resp, err
-	}
-	// 默认伪装 SNI 被源站拒绝时，若请求体可重放，补试一次无 SNI（"none"）握手再判定 sni 通道失败。
-	if req != nil && (req.Body == nil || req.Body == http.NoBody || req.GetBody != nil) {
-		rewindRequestBody(req)
-		if resp2, err2 := roundTripUTLS(req, mode, "sni", "none", nil); err2 == nil {
-			return resp2, nil
-		}
-	}
-	return nil, err
+	return roundTripUTLS(req, mode, "sni", customSNI, nil)
 }

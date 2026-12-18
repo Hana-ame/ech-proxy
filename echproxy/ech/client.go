@@ -43,13 +43,15 @@ const (
 	// DefaultSecondaryDoHURL 是次选兜底 DoH 端点（Cloudflare 1.1.1.1 官方 DoH JSON/Wire 路径：https://1.1.1.1/dns-query）。
 	DefaultSecondaryDoHURL = "https://1.1.1.1/dns-query"
 
-	defaultDohURL   = DefaultPrimaryDoHURL
-	fallbackDohURL  = DefaultSecondaryDoHURL
-	dialTimeout     = netdial.DialTimeout
-	dohTimeout      = netdial.DoHTimeout
-	minTTL          = 60
-	maxTTL          = 24 * 3600
-	maxECHCacheSize = 256
+	defaultDohURL      = DefaultPrimaryDoHURL
+	fallbackDohURL     = DefaultSecondaryDoHURL
+	dialTimeout        = netdial.DialTimeout
+	dohTimeout         = netdial.DoHTimeout
+	minTTL             = 60
+	maxTTL             = 24 * 3600
+	maxECHCacheSize    = 256
+	echNegCacheTTL     = 5 * time.Minute
+	maxECHNegCacheSize = 512
 )
 
 func init() {
@@ -93,15 +95,18 @@ type runtimeConfig struct {
 }
 
 var (
-	cfgPtr        atomic.Pointer[runtimeConfig]
-	cacheMu       sync.Mutex
-	cache         = map[string]*echEntry{}
-	echFlightMu   sync.Mutex
-	echFlights    = map[string]*echFlightCall{}
-	clientsMu     sync.Mutex
-	clients       = map[string]*Client{}
-	lastECHConfig []byte
-	refreshOnce   sync.Once
+	cfgPtr            atomic.Pointer[runtimeConfig]
+	cacheMu           sync.Mutex
+	cache             = map[string]*echEntry{}
+	echNegCache       = map[string]time.Time{}
+	echFlightMu       sync.Mutex
+	echFlights        = map[string]*echFlightCall{}
+	targetECHFlightMu sync.Mutex
+	targetECHFlights  = map[string]*echFlightCall{}
+	clientsMu         sync.Mutex
+	clients           = map[string]*Client{}
+	lastECHConfig     []byte
+	refreshOnce       sync.Once
 
 	dohTransMu        sync.Mutex
 	dohDialTransports = map[string]*http.Transport{}
@@ -655,7 +660,7 @@ func newTransport(echConfig []byte, ipMode string, force bool) *http2.Transport 
 					if remoteIP != "" && isIPUnreachableError(hsErr) {
 						netdial.MarkBadIP(remoteIP)
 					}
-					if IsCertError(hsErr) {
+					if IsCertError(hsErr) || isDeterministicTLSRejectError(hsErr) {
 						permanentErr = hsErr
 					}
 					return nil, hsErr
@@ -871,20 +876,143 @@ func Do(req *http.Request, ipMode ...string) (*http.Response, error) {
 	return nil, err
 }
 
-// fetchTargetECHConfig 查询目标域名自身的 HTTPS RR (type=65) ech= 配置并复用 cache。
-// 不使用 fetchECHConfig 的 8 次指数退避，避免目标站未发布 ECH 时阻塞竞速或滞留后台协程。
-func fetchTargetECHConfig(ctx context.Context, host string) ([]byte, error) {
+// isDeterministicTLSRejectError 判断错误是否为确定性的 TLS 协议层拒绝（如 ECH 拒绝、
+// remote/local TLS alert、record 协议错误等），排除超时、EOF、连接重置与网络不可达。
+func isDeterministicTLSRejectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isIPUnreachableError(err) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	var tlsECHRej *tls.ECHRejectionError
+	if errors.As(err, &tlsECHRej) {
+		return true
+	}
+	var utlsECHRej *utls.ECHRejectionError
+	if errors.As(err, &utlsECHRej) {
+		return true
+	}
+	var tlsAlert tls.AlertError
+	if errors.As(err, &tlsAlert) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, transient := range []string{"eof", "reset", "broken pipe", "forcibly closed", "closed by the remote host", "timeout", "deadline exceeded"} {
+		if strings.Contains(msg, transient) {
+			return false
+		}
+	}
+	for _, pat := range []string{
+		"remote error: tls:",
+		"local error: tls:",
+		"tls: handshake failure",
+		"tls: unrecognized name",
+		"tls: protocol version",
+		"tls: internal error",
+		"tls: illegal parameter",
+		"tls: decode error",
+		"tls: decrypt error",
+		"tls: unexpected message",
+		"tls: bad record mac",
+		"tls: unsupported",
+		"tls: server rejected ech",
+		"tls: first record does not look like a tls handshake",
+		"tls: oversized record",
+	} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func invalidateTargetECHCache(host string) {
 	host = netdial.CleanHost(host)
 	cacheMu.Lock()
-	if e, ok := cache[host]; ok && time.Now().Before(e.expiry) {
+	delete(cache, host)
+	delete(echNegCache, host)
+	cacheMu.Unlock()
+}
+
+func storeTargetECHNegCache(host string) {
+	now := time.Now()
+	cacheMu.Lock()
+	if len(echNegCache) >= maxECHNegCacheSize {
+		for k, exp := range echNegCache {
+			if now.After(exp) {
+				delete(echNegCache, k)
+			}
+		}
+		if len(echNegCache) >= maxECHNegCacheSize {
+			for k := range echNegCache {
+				delete(echNegCache, k)
+				break
+			}
+		}
+	}
+	echNegCache[host] = now.Add(echNegCacheTTL)
+	cacheMu.Unlock()
+}
+
+// fetchTargetECHConfig 查询目标域名自身的 HTTPS RR (type=65) ech= 配置并复用 cache，
+// 带 singleflight 并发去重与 5 分钟“无 ECH 配置”负缓存，避免非 ECH 站点重复打穿 DoH。
+func fetchTargetECHConfig(ctx context.Context, host string) ([]byte, error) {
+	host = netdial.CleanHost(host)
+	now := time.Now()
+	cacheMu.Lock()
+	if e, ok := cache[host]; ok && now.Before(e.expiry) {
 		cfg := e.config
 		cacheMu.Unlock()
 		return cfg, nil
 	}
+	if exp, ok := echNegCache[host]; ok {
+		if now.Before(exp) {
+			cacheMu.Unlock()
+			return nil, fmt.Errorf("no ECH config found for %s (cached)", host)
+		}
+		delete(echNegCache, host)
+	}
 	cacheMu.Unlock()
-	qCtx, cancel := context.WithTimeout(ctx, dohTimeout)
-	defer cancel()
-	return fetchECHConfigOnce(qCtx, host)
+
+	targetECHFlightMu.Lock()
+	call, inFlight := targetECHFlights[host]
+	if !inFlight {
+		call = &echFlightCall{done: make(chan struct{})}
+		targetECHFlights[host] = call
+		go func() {
+			defer func() {
+				targetECHFlightMu.Lock()
+				delete(targetECHFlights, host)
+				close(call.done)
+				targetECHFlightMu.Unlock()
+			}()
+
+			qCtx, cancel := context.WithTimeout(context.Background(), dohTimeout)
+			defer cancel()
+			cfg, err := fetchECHConfigOnce(qCtx, host)
+			if err == nil {
+				cacheMu.Lock()
+				delete(echNegCache, host)
+				cacheMu.Unlock()
+			} else if strings.Contains(err.Error(), "no ECH config found") {
+				storeTargetECHNegCache(host)
+			}
+			call.cfg, call.err = cfg, err
+		}()
+	}
+	targetECHFlightMu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.cfg, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // ECHSelfDo 读取目标域名自身的 HTTPS RR (type=65) ech= 配置，直连目标 IP，
@@ -946,6 +1074,7 @@ func ECHSelfDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 				EncryptedClientHelloConfigList: echCfg,
 				MinVersion:                     tls.VersionTLS13,
 				NextProtos:                     nextProtos,
+				RootCAs:                        netdial.RootPool(),
 				InsecureSkipVerify:             true,
 			}
 			uConn := utls.UClient(rawConn, uCfg, utls.HelloGolang)
@@ -954,6 +1083,9 @@ func ECHSelfDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 			hsCancel()
 			if hsErr != nil {
 				rawConn.Close()
+				if isDeterministicTLSRejectError(hsErr) {
+					invalidateTargetECHCache(host)
+				}
 				return nil, hsErr
 			}
 			if cerr := validateUpstreamCert(ctx, host, uConn.ConnectionState().PeerCertificates); cerr != nil {
@@ -988,7 +1120,9 @@ func ECHSelfDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 				err = err1
 			}
 		}
-		if isIPUnreachableError(err) {
+		if isDeterministicTLSRejectError(err) {
+			invalidateTargetECHCache(host)
+		} else if isIPUnreachableError(err) {
 			netdial.MarkBadIP(ip)
 		}
 		lastErr = err

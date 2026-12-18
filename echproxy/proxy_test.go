@@ -841,10 +841,12 @@ func TestDirectFailureFallsBackToUpstreamProxy(t *testing.T) {
 			Host:      req.Host,
 			Attempted: cloudflare_ech.AllTransportModes,
 			Errs: map[string]error{
-				"direct":   baseErr,
-				"fragment": baseErr,
-				"sni":      baseErr,
-				"ech":      baseErr,
+				"direct":    baseErr,
+				"fragment":  baseErr,
+				"sni-front": baseErr,
+				"sni-none":  baseErr,
+				"ech-cf":    baseErr,
+				"ech-self":  baseErr,
 			},
 		}
 	}

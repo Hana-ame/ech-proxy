@@ -2,7 +2,10 @@ package cloudflare_ech
 
 import (
 	"bytes"
+	"net"
+	"sync"
 	"testing"
+	"time"
 )
 
 func buildTestClientHelloRecord(host string) []byte {
@@ -65,6 +68,9 @@ func TestSplitClientHelloAtSNICoalescedTrailingRecord(t *testing.T) {
 	if !bytes.Equal(reassembled, chRec[5:]) {
 		t.Fatalf("reassembled ClientHello payload mismatch")
 	}
+	if bytes.Contains(parts[0], []byte("inv.nadeko.net")) || bytes.Contains(parts[1], []byte("inv.nadeko.net")) {
+		t.Fatalf("plain SNI was not split across the two fragments")
+	}
 }
 
 func TestSplitClientHelloAtSNITruncatedAndShort(t *testing.T) {
@@ -79,4 +85,89 @@ func TestSplitClientHelloAtSNITruncatedAndShort(t *testing.T) {
 	if parts := splitClientHelloAtSNI(shortRec); len(parts) != 1 || !bytes.Equal(parts[0], shortRec) {
 		t.Fatalf("short record (recLen <= 16) should be returned unsplit")
 	}
+}
+
+type timedWriteRecord struct {
+	at   time.Time
+	data []byte
+}
+
+type recordingStubConn struct {
+	mu     sync.Mutex
+	writes []timedWriteRecord
+}
+
+func (c *recordingStubConn) Read(b []byte) (int, error)       { return 0, nil }
+func (c *recordingStubConn) Close() error                     { return nil }
+func (c *recordingStubConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *recordingStubConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *recordingStubConn) SetDeadline(time.Time) error      { return nil }
+func (c *recordingStubConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *recordingStubConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *recordingStubConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := append([]byte(nil), b...)
+	c.writes = append(c.writes, timedWriteRecord{at: time.Now(), data: cp})
+	return len(b), nil
+}
+
+func TestFragmentConnWriteSplitDelay(t *testing.T) {
+	origDelay := fragmentSplitDelay
+	const testDelay = 30 * time.Millisecond
+	fragmentSplitDelay = testDelay
+	t.Cleanup(func() {
+		fragmentSplitDelay = origDelay
+	})
+
+	chRec := buildTestClientHelloRecord("inv.nadeko.net")
+
+	t.Run("tcpFragmentConn", func(t *testing.T) {
+		stub := &recordingStubConn{}
+		conn := newTCPFragmentConn(stub, 1024)
+		n, err := conn.Write(chRec)
+		if err != nil {
+			t.Fatalf("tcpFragmentConn.Write failed: %v", err)
+		}
+		if n != len(chRec) {
+			t.Fatalf("wrote %d bytes, want %d", n, len(chRec))
+		}
+		if len(stub.writes) < 2 {
+			t.Fatalf("expected >= 2 independent Write calls, got %d", len(stub.writes))
+		}
+		var maxGap time.Duration
+		for i := 1; i < len(stub.writes); i++ {
+			if gap := stub.writes[i].at.Sub(stub.writes[i-1].at); gap > maxGap {
+				maxGap = gap
+			}
+		}
+		if maxGap < testDelay-5*time.Millisecond {
+			t.Fatalf("expected inter-write gap >= %v, got %v", testDelay-5*time.Millisecond, maxGap)
+		}
+	})
+
+	t.Run("tlsFragmentConn", func(t *testing.T) {
+		stub := &recordingStubConn{}
+		conn := newTLSFragmentConn(stub, 1024)
+		n, err := conn.Write(chRec)
+		if err != nil {
+			t.Fatalf("tlsFragmentConn.Write failed: %v", err)
+		}
+		if n != len(chRec) {
+			t.Fatalf("wrote %d bytes, want %d", n, len(chRec))
+		}
+		if len(stub.writes) < 2 {
+			t.Fatalf("expected >= 2 independent Write calls, got %d", len(stub.writes))
+		}
+		var maxGap time.Duration
+		for i := 1; i < len(stub.writes); i++ {
+			if gap := stub.writes[i].at.Sub(stub.writes[i-1].at); gap > maxGap {
+				maxGap = gap
+			}
+		}
+		if maxGap < testDelay-5*time.Millisecond {
+			t.Fatalf("expected inter-write gap >= %v, got %v", testDelay-5*time.Millisecond, maxGap)
+		}
+	})
 }

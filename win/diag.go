@@ -31,7 +31,7 @@ var diagTests = []struct {
 	{"tcp", "逐 IP 的 TCP 443 建连计时：区分黑洞(timeout) / RST / refused"},
 	{"tls", "TLS 握手：版本、套件、ALPN、证书签发者与 hostname 校验（-sni 可切伪装 SNI）"},
 	{"http", "单通道完整 HTTP GET 并打印响应头与字节数（-transport 选通道）"},
-	{"transport", "逐通道 HTTP：direct/fragment/sni/ech/auto 各打一次（等价于 probe）"},
+	{"transport", "逐通道 HTTP：direct/fragment/sni-front/sni-none/ech-cf/ech-self/auto 各打一次（等价于 probe）"},
 	{"cookie", "原域名模式 Set-Cookie 透传：检查 Domain 是否被改写成请求 host"},
 	{"fallback", "只测上游兜底代理（-fallback）能否打通"},
 	{"config", "拉取/校验上游配置，并打印目标域名命中的 upstream 条目"},

@@ -64,8 +64,8 @@ func FlagOverviewText() string {
     -no-local-bypass    忽略本地 bypass.txt，强制使用在线绕过名单
 
   诊断子命令（一次性真实请求，不启动监听、不改系统代理与 hosts）:
-    probe -host <域名>   逐通道诊断：direct / fragment / sni / ech / auto 各打一次并打印状态码与错误
-      -transport <通道>  只测指定通道（direct|fragment|sni|ech|auto）
+    probe -host <域名>   逐通道诊断：direct / fragment / sni-front / sni-none / ech-cf / ech-self 各打一次并打印状态码与错误
+      -transport <通道>  只测指定通道（direct|fragment|sni-front|sni-none|ech-cf|ech-self|auto）
       -path <路径>       请求路径（默认 /）
       -timeout <时长>    单通道超时（默认 20s）
       例：ech-proxy probe -host steamcommunity.com -ip 4
@@ -376,7 +376,7 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	probeHost := fs.String("host", getenv("ECH_PROXY_PROBE_HOST"), "probe: 目标域名")
 	// 注意：不能用全局 -mode。全局 -mode 只接受运行方案（smart/local/portal/http），
 	// 传 transport 名会被 parseCLIArgs 判为 unknown -mode 而直接报错退出。
-	probeMode := fs.String("transport", getenv("ECH_PROXY_PROBE_TRANSPORT"), "probe: 只测指定通道 (direct|fragment|sni|ech|auto)")
+	probeMode := fs.String("transport", getenv("ECH_PROXY_PROBE_TRANSPORT"), "probe: 只测指定通道 (direct|fragment|sni-front|sni-none|ech-cf|ech-self|auto)")
 	probePath := fs.String("path", getenv("ECH_PROXY_PROBE_PATH"), "probe: 请求路径")
 	probeTimeout := fs.Duration("timeout", 20*time.Second, "probe: 单模式超时")
 	diagTest := fs.String("test", getenv("ECH_PROXY_DIAG_TEST"), "diag: 要单独测试的功能 (dns|tcp|tls|http|transport|cookie|fallback|config|pac|all)")
@@ -1189,9 +1189,10 @@ func openBrowser(url string) {
 	}
 }
 
-// probeDefaultModes 是 runTransportProbe 未指定 -mode 时依次尝试的通道顺序：
-// direct（原样直连）→ fragment（TCP 报文级分片）→ sni（伪装 SNI）→ ech → auto（三路竞速，即线上默认）。
-var probeDefaultModes = []string{"direct", "fragment", "sni", "ech", "auto"}
+// probeDefaultModes 是 runTransportProbe 未指定 -transport 时依次尝试的通道顺序，
+// 与线上 auto 的严格串行时序保持一致：非 ECH 通道优先，ECH 通道最后
+// （带 0xfe0d ECH 扩展的连接可能触发短暂 RST 连坐，不能排在前面污染后续诊断）。
+var probeDefaultModes = []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf", "ech-self"}
 
 // runTransportProbe 逐个通道打一次真实请求，用来定位「all transport modes failed」到底是哪条链路挂了。
 //

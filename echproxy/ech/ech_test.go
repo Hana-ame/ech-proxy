@@ -599,28 +599,35 @@ func TestRoundTripExhaustsAllFourModesBeforeAllModesFailedError(t *testing.T) {
 	}
 }
 
-func TestRoundTripStaggeredRaceReachesECHWhenDirectAndFragmentHang(t *testing.T) {
-	host := "stagger-ech.example.test"
+func TestRoundTripSequentialOrderReachesECHLast(t *testing.T) {
+	host := "seq-ech.example.test"
 	clearCachedRoute(host)
 	defer clearCachedRoute(host)
 
-	hangUntilCanceled := func(req *http.Request, ipMode string) (*http.Response, error) {
-		<-req.Context().Done()
-		return nil, req.Context().Err()
+	var mu sync.Mutex
+	var order []string
+	record := func(mode string, err error) func(*http.Request, string) (*http.Response, error) {
+		return func(req *http.Request, ipMode string) (*http.Response, error) {
+			mu.Lock()
+			order = append(order, mode)
+			mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return makeOKResponse(req, "via-ech"), nil
+		}
 	}
 
 	stubTransportModeFns(
 		t,
-		15*time.Millisecond,
-		hangUntilCanceled,
-		hangUntilCanceled,
-		func(req *http.Request, ipMode string) (*http.Response, error) {
-			return nil, errors.New("sni rejected")
-		},
-		func(req *http.Request, ipMode string) (*http.Response, error) {
-			return makeOKResponse(req, "via-ech"), nil
-		},
+		10*time.Millisecond,
+		record("direct", errors.New("direct failed")),
+		record("fragment", errors.New("fragment failed")),
+		record("sni-front", errors.New("sni rejected")),
+		record("ech-cf", nil),
 	)
+	sniNoneDoFn = record("sni-none", errors.New("sni-none failed"))
+	echSelfDoFn = record("ech-self", errors.New("ech-self failed"))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -637,6 +644,13 @@ func TestRoundTripStaggeredRaceReachesECHWhenDirectAndFragmentHang(t *testing.T)
 	}
 	if cached, ok := getCachedRoute(host); !ok || cached != "ech-cf" {
 		t.Errorf("cached route = (%q, %v), want (ech-cf, true)", cached, ok)
+	}
+	wantOrder := []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf"}
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	if strings.Join(got, ",") != strings.Join(wantOrder, ",") {
+		t.Errorf("probe order = %v, want strict sequential %v", got, wantOrder)
 	}
 }
 

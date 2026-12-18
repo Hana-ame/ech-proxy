@@ -453,6 +453,10 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 // direct / fragment，以及 4 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
 var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "sni-none", "sni-front"}
 
+// probeModeOrder 是 auto 探测的严格串行顺序：非 ECH 通道优先，ECH 通道最后，
+// 避免 0xfe0d 触发的 RST 连坐同批其他通道（详见 probeAllModes 注释）。
+var probeModeOrder = []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf", "ech-self"}
+
 // ErrDNSResolveFailed 表示通道在 DoH/DNS 解析阶段即已失败，根本未进入 TCP/TLS 拨号。
 // 出现该错误时 ExhaustedAllModes() 必须返回 false，防止未真正尝试传输通道就直接漏入全局代理。
 var ErrDNSResolveFailed = errors.New("dns resolve failed")
@@ -558,11 +562,20 @@ func buildAllModesError(host string, modeErrs map[string]error) *AllModesFailedE
 	}
 }
 
-// probeAllModes 对尚未尝试过的本地通道执行阶梯并发竞速（direct -> fragment -> sni+ech）：
-//   - 保留 direct 优先（正常站点 0 额外开销），但遇到 GFW 黑洞静默丢包时按 probeStageStagger 阶梯拉起
-//     fragment 与 sni/ech，避免单通道超时耗尽预算导致后续通道根本没机会执行；
-//   - 只要任一通道提前失败，立即触发下一阶段而不空等；
-//   - 只有当 direct / fragment / sni / ech 全部 4 种通道均实际执行并失败时，才返回 *AllModesFailedError。
+// probeAllModes 对尚未尝试过的本地通道按固定时序严格串行尝试，绝不并行竞速：
+//
+//	direct -> fragment -> sni-front -> sni-none -> ech-cf -> ech-self
+//
+// 为什么禁止竞速：实测当前网络对任何携带 TLS ECH 扩展（0xfe0d，包括 uTLS
+// HelloChrome_120 自带的 GREASE-ECH）的 ClientHello 会立即回 RST，并且这种
+// 回包在同一目标 IP:port 上存在短暂连坐窗口。若把 ech-* 与 sni-* 并行竞速，
+// ech 连接发出的 0xfe0d 会把同批正常、不含 0xfe0d 的 sni 连接一起打成 RST。
+// 因此：
+//   - 先走不发送 0xfe0d 的通道（direct / fragment / sni-front / sni-none）；
+//   - ech-cf / ech-self 排在最后；其中 ech-self 直接带 ECH 打目标源站 IP，影响面最大，
+//     放在最末位，只有前面通道全部失败才会触发；
+//   - 任一通道成功即写入路由缓存并返回，后续同域名请求直接复用；
+//   - 只有全部通道都实际执行并失败时才返回 *AllModesFailedError。
 func probeAllModes(req *http.Request, normIPMode, host string, alreadyFailed map[string]error) (*http.Response, error) {
 	parentCtx := context.Background()
 	if req != nil && req.Context() != nil {
@@ -574,206 +587,41 @@ func probeAllModes(req *http.Request, normIPMode, host string, alreadyFailed map
 		modeErrs[m] = err
 	}
 
-	rawStages := [][]string{
-		{"direct"},
-		{"fragment"},
-		{"ech-self", "ech-cf", "sni-none", "sni-front"},
-	}
-	var stages [][]string
-	totalRemaining := 0
-	for _, st := range rawStages {
-		var filtered []string
-		for _, m := range st {
-			if _, failed := modeErrs[m]; !failed {
-				filtered = append(filtered, m)
-			}
+	var lastErr error
+	for _, mode := range probeModeOrder {
+		if _, failed := modeErrs[mode]; failed {
+			continue
 		}
-		if len(filtered) > 0 {
-			stages = append(stages, filtered)
-			totalRemaining += len(filtered)
+		if ctxErr := parentCtx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
+		rewindRequestBody(req)
+		resp, err := doSingleMode(req, mode, normIPMode)
+		if err == nil && resp == nil {
+			err = fmt.Errorf("%s returned nil response", mode)
+		}
+		if err == nil {
+			setCachedRoute(host, mode)
+			return resp, nil
+		}
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if ctxErr := parentCtx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		modeErrs[mode] = err
+		lastErr = err
 	}
-	if totalRemaining == 0 {
-		allErr := buildAllModesError(host, modeErrs)
+
+	allErr := buildAllModesError(host, modeErrs)
+	if allErr.ExhaustedAllModes() {
 		return nil, allErr
 	}
-
-	bodyBytes, canRace := bufferRaceBody(req)
-	if !canRace {
-		// 请求体不可安全缓冲克隆（>1MB 或未知长度超限）：串行尝试；
-		// 仅在能够完整尝试全部 4 种模式时才返回 AllModesFailedError，否则返回原始错误阻止误转全局代理。
-		replayable := req.GetBody != nil
-		var lastErr error
-		triedCount := 0
-		for _, st := range stages {
-			for _, m := range st {
-				if triedCount > 0 && !replayable {
-					if lastErr != nil {
-						return nil, lastErr
-					}
-					return nil, fmt.Errorf("non-replayable body aborted mode probing for %s", host)
-				}
-				rewindRequestBody(req)
-				resp, err := doSingleMode(req, m, normIPMode)
-				triedCount++
-				if err == nil && resp != nil {
-					setCachedRoute(host, m)
-					return resp, nil
-				}
-				if resp != nil && resp.Body != nil {
-					_ = resp.Body.Close()
-				}
-				if err == nil {
-					err = fmt.Errorf("%s returned nil response", m)
-				}
-				if ctxErr := parentCtx.Err(); ctxErr != nil {
-					return nil, ctxErr
-				}
-				modeErrs[m] = err
-				lastErr = err
-			}
-		}
-		allErr := buildAllModesError(host, modeErrs)
-		if allErr.ExhaustedAllModes() {
-			return nil, allErr
-		}
-		if lastErr != nil {
-			return nil, lastErr
-		}
-		return nil, fmt.Errorf("transport mode probing incomplete for %s", host)
+	if lastErr != nil {
+		return nil, lastErr
 	}
-
-	racers := make(map[string]context.CancelFunc, totalRemaining)
-	resCh := make(chan raceResult, totalRemaining)
-	nextStage := 0
-	inFlight := 0
-
-	launchStage := func() {
-		if nextStage >= len(stages) {
-			return
-		}
-		for _, mode := range stages[nextStage] {
-			ctx, cancel := context.WithCancel(parentCtx)
-			racers[mode] = cancel
-			cloneReq := cloneRequestForRace(req, ctx, bodyBytes)
-			callFn := modeHandler(mode)
-			inFlight++
-			go func(m string, r *http.Request, fn func(*http.Request, string) (*http.Response, error)) {
-				resp, err := fn(r, normIPMode)
-				if err == nil && resp == nil {
-					err = fmt.Errorf("%s returned nil response", m)
-				}
-				resCh <- raceResult{mode: m, resp: resp, err: err}
-			}(mode, cloneReq, callFn)
-		}
-		nextStage++
-	}
-
-	launchStage()
-
-	var staggerTimer *time.Timer
-	var staggerCh <-chan time.Time
-	resetStagger := func() {
-		if nextStage >= len(stages) {
-			if staggerTimer != nil {
-				staggerTimer.Stop()
-			}
-			staggerCh = nil
-			return
-		}
-		d := probeStageStagger
-		if d <= 0 {
-			d = time.Millisecond
-		}
-		if staggerTimer == nil {
-			staggerTimer = time.NewTimer(d)
-		} else {
-			if !staggerTimer.Stop() {
-				select {
-				case <-staggerTimer.C:
-				default:
-				}
-			}
-			staggerTimer.Reset(d)
-		}
-		staggerCh = staggerTimer.C
-	}
-	resetStagger()
-	defer func() {
-		if staggerTimer != nil {
-			staggerTimer.Stop()
-		}
-	}()
-
-	for inFlight > 0 || nextStage < len(stages) {
-		select {
-		case <-parentCtx.Done():
-			for _, cancel := range racers {
-				cancel()
-			}
-			if inFlight > 0 {
-				go func(rem int) {
-					for i := 0; i < rem; i++ {
-						r := <-resCh
-						if r.resp != nil && r.resp.Body != nil {
-							_ = r.resp.Body.Close()
-						}
-					}
-				}(inFlight)
-			}
-			return nil, parentCtx.Err()
-
-		case <-staggerCh:
-			launchStage()
-			resetStagger()
-
-		case res := <-resCh:
-			inFlight--
-			if res.err == nil && res.resp != nil {
-				winnerCancel := racers[res.mode]
-				delete(racers, res.mode)
-				for _, cancel := range racers {
-					cancel()
-				}
-				if winnerCancel != nil {
-					if res.resp.Body != nil {
-						res.resp.Body = &bodyCloseNotifier{
-							ReadCloser: res.resp.Body,
-							onClose:    winnerCancel,
-						}
-					} else {
-						winnerCancel()
-					}
-				}
-				if inFlight > 0 {
-					go func(rem int) {
-						for i := 0; i < rem; i++ {
-							r := <-resCh
-							if r.resp != nil && r.resp.Body != nil {
-								_ = r.resp.Body.Close()
-							}
-						}
-					}(inFlight)
-				}
-				setCachedRoute(host, res.mode)
-				return res.resp, nil
-			}
-			if res.resp != nil && res.resp.Body != nil {
-				_ = res.resp.Body.Close()
-			}
-			modeErrs[res.mode] = res.err
-			// 当前阶段所有分支都已失败：无需空等阶梯定时器，立刻推进下一阶段。
-			if inFlight == 0 && nextStage < len(stages) {
-				launchStage()
-				resetStagger()
-			}
-		}
-	}
-
-	for _, cancel := range racers {
-		cancel()
-	}
-	return nil, buildAllModesError(host, modeErrs)
+	return nil, fmt.Errorf("transport mode probing incomplete for %s", host)
 }
 
 // RoundTrip 统一调度上游请求通道（供 PAC 方案、443 方案、8443 方案共同复用），并在所有 HTTPS 路径核对上游证书。
@@ -1152,6 +1000,27 @@ func doResolveHostIPs(ctx context.Context, host, normMode, cacheKey string) ([]s
 	return ips, nil
 }
 
+// stripECHGrease 移除 uTLS 预设指纹内置的 GREASE ECH（TLS 扩展 0xfe0d）扩展。
+// 部分网络路径会对任何携带 0xfe0d 的 ClientHello 直接回 RST（即使并未启用真实 ECH），
+// 而 HelloChrome_120 预设自带 BoringGREASEECH，会让伪装 SNI / 空 SNI 通道在握手第一步
+// 就被瞬间重置。去掉该扩展后 Chrome 指纹其余字段保持不变，握手可正常完成。
+// 注意：真实 ECH 通道（EncryptedClientHelloConfigList 非空）不走这里，必须保留 0xfe0d。
+func stripECHGrease(uConn *utls.UConn) error {
+	if err := uConn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	kept := uConn.Extensions[:0]
+	for _, ext := range uConn.Extensions {
+		switch ext.(type) {
+		case *utls.GREASEEncryptedClientHelloExtension, *utls.UnimplementedECHExtension:
+			continue
+		}
+		kept = append(kept, ext)
+	}
+	uConn.Extensions = kept
+	return nil
+}
+
 func dialUTLSOnce(ctx context.Context, ip, port, sniName, verifyHost string, nextProtos []string, helloID utls.ClientHelloID, wrapConn func(net.Conn) net.Conn) (*utls.UConn, error) {
 	tcpTimeout := 3500 * time.Millisecond
 	// 端口不能写死 443：原域名模式下客户端可能访问 2053/2083/2087/2096/8443 等
@@ -1176,6 +1045,12 @@ func dialUTLSOnce(ctx context.Context, ip, port, sniName, verifyHost string, nex
 		InsecureSkipVerify: true,
 		NextProtos:         nextProtos,
 	}, helloID)
+	// 非 ECH 的 uTLS 通道（伪装/空 SNI、分片降级）必须剔除预设指纹里的 0xfe0d GREASE-ECH 扩展，
+	// 否则会被针对该扩展的规则直接 RST。
+	if err := stripECHGrease(uConn); err != nil {
+		rawConn.Close()
+		return nil, err
+	}
 	hsCtx, hsCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer hsCancel()
 	if err := uConn.HandshakeContext(hsCtx); err != nil {

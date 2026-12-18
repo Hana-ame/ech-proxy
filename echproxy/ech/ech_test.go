@@ -599,8 +599,8 @@ func TestRoundTripExhaustsAllFourModesBeforeAllModesFailedError(t *testing.T) {
 	}
 }
 
-func TestRoundTripSequentialOrderReachesECHLast(t *testing.T) {
-	host := "seq-ech.example.test"
+func TestRoundTripSNIStageRunsBeforeECHStage(t *testing.T) {
+	host := "stage-order.example.test"
 	clearCachedRoute(host)
 	defer clearCachedRoute(host)
 
@@ -645,12 +645,27 @@ func TestRoundTripSequentialOrderReachesECHLast(t *testing.T) {
 	if cached, ok := getCachedRoute(host); !ok || cached != "ech-cf" {
 		t.Errorf("cached route = (%q, %v), want (ech-cf, true)", cached, ok)
 	}
-	wantOrder := []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf"}
+
 	mu.Lock()
 	got := append([]string(nil), order...)
 	mu.Unlock()
-	if strings.Join(got, ",") != strings.Join(wantOrder, ",") {
-		t.Errorf("probe order = %v, want strict sequential %v", got, wantOrder)
+	if len(got) < 4 || got[0] != "direct" || got[1] != "fragment" {
+		t.Fatalf("probe order = %v, want direct then fragment first", got)
+	}
+	lastSNI, firstECH := -1, -1
+	for i, m := range got {
+		if m == "sni-front" || m == "sni-none" {
+			lastSNI = i
+		}
+		if (m == "ech-cf" || m == "ech-self") && firstECH == -1 {
+			firstECH = i
+		}
+	}
+	if lastSNI == -1 || firstECH == -1 {
+		t.Fatalf("probe order = %v, missing sni or ech attempts", got)
+	}
+	if lastSNI > firstECH {
+		t.Errorf("SNI stage must start before ECH stage, order = %v", got)
 	}
 }
 

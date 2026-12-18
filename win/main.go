@@ -1240,9 +1240,9 @@ func openBrowser(url string) {
 	}
 }
 
-// probeDefaultModes 是 runTransportProbe 未指定 -transport 时依次尝试的通道顺序，
-// 与线上 auto 的严格串行时序保持一致：非 ECH 通道优先，ECH 通道最后
-// （带 0xfe0d ECH 扩展的连接可能触发短暂 RST 连坐，不能排在前面污染后续诊断）。
+// probeDefaultModes 是 runTransportProbe 未指定 -transport 时逐个尝试的通道顺序：
+// 非 ECH 通道优先，ECH 通道最后（与线上 auto 的 SNI 阶段先于 ECH 阶段一致；
+// 带 0xfe0d ECH 扩展的连接可能触发短暂 RST 连坐，排在前面会污染后续诊断）。
 var probeDefaultModes = []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf", "ech-self"}
 
 // runTransportProbe 逐个通道打一次真实请求，用来定位「all transport modes failed」到底是哪条链路挂了。

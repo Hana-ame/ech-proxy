@@ -649,23 +649,25 @@ func TestRoundTripSNIStageRunsBeforeECHStage(t *testing.T) {
 	mu.Lock()
 	got := append([]string(nil), order...)
 	mu.Unlock()
-	if len(got) < 4 || got[0] != "direct" || got[1] != "fragment" {
-		t.Fatalf("probe order = %v, want direct then fragment first", got)
+	if len(got) < 4 {
+		t.Fatalf("probe order = %v, too few attempts", got)
 	}
-	lastSNI, firstECH := -1, -1
+	lastSNI, firstOther := -1, -1
 	for i, m := range got {
 		if m == "sni-front" || m == "sni-none" {
 			lastSNI = i
-		}
-		if (m == "ech-cf" || m == "ech-self") && firstECH == -1 {
-			firstECH = i
+		} else if firstOther == -1 {
+			firstOther = i
 		}
 	}
-	if lastSNI == -1 || firstECH == -1 {
-		t.Fatalf("probe order = %v, missing sni or ech attempts", got)
+	if lastSNI == -1 || firstOther == -1 {
+		t.Fatalf("probe order = %v, missing sni or non-sni attempts", got)
 	}
-	if lastSNI > firstECH {
-		t.Errorf("SNI stage must start before ECH stage, order = %v", got)
+	if lastSNI > firstOther {
+		t.Errorf("SNI stage must finish before remaining modes race, order = %v", got)
+	}
+	if got[0] != "sni-front" && got[0] != "sni-none" {
+		t.Errorf("SNI stage must start first, order = %v", got)
 	}
 }
 

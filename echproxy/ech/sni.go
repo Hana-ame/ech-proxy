@@ -453,14 +453,13 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 // direct / fragment，以及 4 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
 var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "sni-none", "sni-front"}
 
-// probeModeStages 是 auto 探测的分阶段竞速顺序：同一阶段内并行竞速，阶段之间按
-// probeStageStagger 阶梯启动；SNI 阶段单独提前、ECH 阶段后置，避免 ECH 的 0xfe0d
-// 触发的 RST 连坐同批竞速中的 SNI 连接（详见 probeAllModes 注释）。
+// probeModeStages 是 auto 探测的分阶段竞速顺序：同一阶段内全部并行竞速，阶段之间按
+// probeStageStagger 阶梯启动；只有 SNI 通道单独提前一个阶段先发，其余通道（direct /
+// fragment / ech-cf / ech-self）放在下一阶段一起竞速，避免 ECH 的 0xfe0d 触发的
+// RST 连坐同批竞速中的 SNI 连接（详见 probeAllModes 注释）。
 var probeModeStages = [][]string{
-	{"direct"},
-	{"fragment"},
 	{"sni-front", "sni-none"},
-	{"ech-cf", "ech-self"},
+	{"direct", "fragment", "ech-cf", "ech-self"},
 }
 
 // ErrDNSResolveFailed 表示通道在 DoH/DNS 解析阶段即已失败，根本未进入 TCP/TLS 拨号。
@@ -570,16 +569,14 @@ func buildAllModesError(host string, modeErrs map[string]error) *AllModesFailedE
 
 // probeAllModes 对尚未尝试过的本地通道执行分阶段并发竞速：
 //
-//	阶段1: direct
-//	阶段2: fragment
-//	阶段3: sni-front + sni-none（并行竞速，提前启动）
-//	阶段4: ech-cf + ech-self（并行竞速，晚于 SNI 阶段启动）
+//	阶段1: sni-front + sni-none（并行竞速，提前启动）
+//	阶段2: direct + fragment + ech-cf + ech-self（剩余通道全部并行竞速）
 //
 // 为什么 SNI 阶段要提前而不是和 ECH 同批竞速：实测当前网络对任何携带 TLS ECH 扩展
 // （0xfe0d）的 ClientHello 会立即回 RST，并在同一目标 IP:port 上存在短暂连坐窗口。
 // 若 ech-* 与 sni-* 同批并发，ech 发出的 0xfe0d 会把同批正常、不含 0xfe0d 的 sni
-// 连接一起打成 RST。因此把 SNI 阶段提前一个阶梯单独先发，让 SNI 握手先完成；
-// SNI 一旦成功就直接返回并取消其余分支，ECH 阶段不会再启动。
+// 连接一起打成 RST。因此只把 SNI 阶段提前一个阶梯单独先发，让 SNI 握手先完成；
+// SNI 一旦成功就直接返回并取消其余分支，后面的竞速阶段不会再启动。
 //   - 只要任一通道成功即写入路由缓存并返回，后续同域名请求直接复用；
 //   - 当前阶段全部失败时立即推进下一阶段，不空等阶梯定时器；
 //   - 只有全部通道都实际执行并失败时才返回 *AllModesFailedError。

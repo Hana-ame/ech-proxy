@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -29,6 +30,7 @@ const (
 	TrayCmdDumpMemory    uintptr = 1016
 	TrayCmdAllMode       uintptr = 1017
 	TrayCmdECHHTTP3      uintptr = 1018
+	TrayCmdAutoStart     uintptr = 1019
 )
 
 type ConsoleWindowDriver interface {
@@ -55,28 +57,30 @@ const (
 )
 
 type TrayController struct {
-	mu              sync.Mutex
-	ListenAddr      string
-	FeedbackURL     string
-	PortalURL       string
-	CAPath          string
-	LogDir          string
-	IPMode          string
-	SysProxy        *SysProxyManager
-	AdScript        *echproxy.AdScriptManager
-	Updater         *Updater
-	Console         ConsoleWindowDriver
-	SetIPModeFn     func(string)
-	SetECHHTTP3Fn   func(bool)
-	OpenURLFn       func(string)
-	CopyClipboardFn func(string) error
-	InstallCAFn     func(string) error
-	UninstallCAFn   func(string) error
-	CheckUpdateFn   func() (bool, error)
-	DumpMemoryFn    func() string
-	NotifyFn        func(title, msg string, isError bool)
-	OnExit          func()
-	OnStateChanged  func()
+	mu                 sync.Mutex
+	ListenAddr         string
+	FeedbackURL        string
+	PortalURL          string
+	CAPath             string
+	LogDir             string
+	IPMode             string
+	SysProxy           *SysProxyManager
+	AdScript           *echproxy.AdScriptManager
+	Updater            *Updater
+	Console            ConsoleWindowDriver
+	SetIPModeFn        func(string)
+	SetECHHTTP3Fn      func(bool)
+	AutoStartEnabledFn func() bool
+	SetAutoStartFn     func(bool) error
+	OpenURLFn          func(string)
+	CopyClipboardFn    func(string) error
+	InstallCAFn        func(string) error
+	UninstallCAFn      func(string) error
+	CheckUpdateFn      func() (bool, error)
+	DumpMemoryFn       func() string
+	NotifyFn           func(title, msg string, isError bool)
+	OnExit             func()
+	OnStateChanged     func()
 
 	updateState UpdateCheckState
 	updateError string
@@ -87,20 +91,22 @@ func NewTrayController(listenAddr, portalURL, caPath string, sysProxy *SysProxyM
 		console = newPlatformConsoleDriver()
 	}
 	return &TrayController{
-		ListenAddr:      NormalizeLoopbackHostPort(listenAddr),
-		FeedbackURL:     DefaultFeedbackURL,
-		PortalURL:       portalURL,
-		CAPath:          caPath,
-		IPMode:          echproxy.EffectiveIPMode(echproxy.GetGlobalIPMode()),
-		SysProxy:        sysProxy,
-		Console:         console,
-		SetIPModeFn:     echproxy.SetGlobalIPMode,
-		SetECHHTTP3Fn:   echproxy.SetECHHTTP3,
-		OpenURLFn:       openBrowser,
-		CopyClipboardFn: copyToClipboardOnPlatform,
-		InstallCAFn:     installCAOnPlatform,
-		UninstallCAFn:   uninstallCAOnPlatform,
-		OnExit:          onExit,
+		ListenAddr:         NormalizeLoopbackHostPort(listenAddr),
+		FeedbackURL:        DefaultFeedbackURL,
+		PortalURL:          portalURL,
+		CAPath:             caPath,
+		IPMode:             echproxy.EffectiveIPMode(echproxy.GetGlobalIPMode()),
+		SysProxy:           sysProxy,
+		Console:            console,
+		SetIPModeFn:        echproxy.SetGlobalIPMode,
+		SetECHHTTP3Fn:      echproxy.SetECHHTTP3,
+		AutoStartEnabledFn: AutoStartEnabled,
+		SetAutoStartFn:     SetAutoStart,
+		OpenURLFn:          openBrowser,
+		CopyClipboardFn:    copyToClipboardOnPlatform,
+		InstallCAFn:        installCAOnPlatform,
+		UninstallCAFn:      uninstallCAOnPlatform,
+		OnExit:             onExit,
 	}
 }
 
@@ -112,6 +118,48 @@ func (tc *TrayController) CurrentIPMode() string {
 
 func (tc *TrayController) ECHHTTP3Enabled() bool {
 	return echproxy.GetECHHTTP3()
+}
+
+func (tc *TrayController) AutoStartEnabled() bool {
+	tc.mu.Lock()
+	fn := tc.AutoStartEnabledFn
+	tc.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return AutoStartEnabled()
+}
+
+func (tc *TrayController) SetAutoStart(enabled bool) error {
+	tc.mu.Lock()
+	fn, notify, cb := tc.SetAutoStartFn, tc.NotifyFn, tc.OnStateChanged
+	tc.mu.Unlock()
+	if fn == nil {
+		fn = SetAutoStart
+	}
+	err := fn(enabled)
+	if err != nil {
+		log.Printf("[Tray] set autostart (%v) failed: %v", enabled, err)
+		if notify != nil {
+			if errors.Is(err, errAutoStartUnsupported) {
+				notify("ech-proxy 开机自启动不支持", "当前操作系统不支持开机自启动。", true)
+			} else {
+				notify("ech-proxy 开机自启动设置失败", err.Error(), true)
+			}
+		}
+		return err
+	}
+	if notify != nil {
+		if enabled {
+			notify("ech-proxy 已开启开机自启动", "下次登录 Windows 时将自动在后台启动。", false)
+		} else {
+			notify("ech-proxy 已关闭开机自启动", "已从当前用户 Windows 启动项中移除。", false)
+		}
+	}
+	if cb != nil {
+		cb()
+	}
+	return nil
 }
 
 func (tc *TrayController) SetECHHTTP3(enabled bool) {
@@ -332,6 +380,7 @@ func (tc *TrayController) MenuItems() []TrayMenuItem {
 		{ID: TrayCmdSysProxyPAC, Title: "系统代理：自动配置 PAC 模式 (推荐)", Checked: curMode == SysProxyPAC},
 		{ID: TrayCmdSysProxyClear, Title: clearTitle, Checked: curMode == SysProxyOff},
 		{ID: TrayCmdAllMode, Title: "全代理模式：所有网站均走代理 (ALL, 即时生效)", Checked: allMode},
+		{ID: TrayCmdAutoStart, Title: "开机自启动 (Start with Windows)", Checked: tc.AutoStartEnabled()},
 		{Separator: true},
 		{ID: TrayCmdIPModeV4, Title: "强制 v4 出口", Checked: curIPMode == "v4"},
 		{ID: TrayCmdIPModeV6, Title: "强制 v6 出口", Checked: curIPMode == "v6"},
@@ -371,6 +420,8 @@ func (tc *TrayController) HandleCommand(cmdID uintptr) bool {
 		}
 	case TrayCmdAllMode:
 		_ = tc.SetAllMode(!tc.AllMode())
+	case TrayCmdAutoStart:
+		_ = tc.SetAutoStart(!tc.AutoStartEnabled())
 	case TrayCmdIPModeV4:
 		tc.SetIPMode("v4")
 	case TrayCmdIPModeV6:

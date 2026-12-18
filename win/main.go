@@ -102,6 +102,9 @@ func FlagOverviewText() string {
                         params base64 JSON）指定目标，proxy_scheme/proxy_referer/proxy_cookie 覆盖请求头；
                         上游请求全部经 fragment/sni/ech 转发，直连被封时同样回落 -fallback。
                         例：curl "http://127.0.0.1:8080/" -H "X-Host: example.com"
+    -autostart          启用开机自启动（写入当前用户 Run 项）
+    -no-autostart       禁用开机自启动（删除 Run 项）
+    -autostart-status   打印开机自启动状态
     -no-tray            禁用系统托盘图标
     -local-ip <ip>      指定首选 DoH 引导 IP
     -v                  输出逐请求详细调试日志
@@ -371,6 +374,9 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	caExport := fs.String("ca-export", "", "导出 CA")
 	caInstall := fs.Bool("ca-install", false, "安装 CA")
 	caUninstall := fs.Bool("ca-uninstall", false, "卸载 CA")
+	autostartOn := fs.Bool("autostart", false, "启用开机自启动（写入当前用户 Run 项）")
+	autostartOff := fs.Bool("no-autostart", false, "禁用开机自启动（删除 Run 项）")
+	autostartStatus := fs.Bool("autostart-status", false, "打印开机自启动状态")
 	allowConnect := fs.Bool("allow-connect", true, "允许 CONNECT")
 	connectMode := fs.String("connect-mode", echproxy.ConnectModeAuto, "CONNECT 模式")
 	probeHost := fs.String("host", getenv("ECH_PROXY_PROBE_HOST"), "probe: 目标域名")
@@ -411,6 +417,12 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		action = "ca-uninstall"
 	case *caExport != "":
 		action = "ca-export"
+	case *autostartOn:
+		action = "autostart"
+	case *autostartOff:
+		action = "autostart-off"
+	case *autostartStatus:
+		action = "autostart-status"
 	}
 	if action == "ca-export" && *caExport == "" && fs.NArg() > 0 {
 		*caExport = fs.Arg(0)
@@ -804,6 +816,45 @@ func runToolAction(cmd CLICommand, out io.Writer) int {
 	case "sysproxy-status":
 		mgr := NewSysProxyManager(cmd.Addr, nil)
 		fmt.Fprintf(out, "%s\n", mgr.StatusText())
+		return 0
+	case "autostart":
+		if !AutoStartSupported() {
+			fmt.Fprintf(out, "ERROR: 当前操作系统不支持开机自启动\n")
+			return 1
+		}
+		if err := SetAutoStart(true); err != nil {
+			fmt.Fprintf(out, "ERROR: 启用开机自启动失败: %v\n", err)
+			return 1
+		}
+		cmdLine, _ := AutoStartCommand()
+		fmt.Fprintf(out, "已启用开机自启动: %s\n", cmdLine)
+		return 0
+	case "autostart-off":
+		if !AutoStartSupported() {
+			fmt.Fprintf(out, "ERROR: 当前操作系统不支持开机自启动\n")
+			return 1
+		}
+		if err := SetAutoStart(false); err != nil {
+			fmt.Fprintf(out, "ERROR: 禁用开机自启动失败: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(out, "已禁用开机自启动\n")
+		return 0
+	case "autostart-status":
+		if !AutoStartSupported() {
+			fmt.Fprintf(out, "ERROR: 当前操作系统不支持开机自启动\n")
+			return 1
+		}
+		enabled := AutoStartEnabled()
+		cmdLine, _ := AutoStartCommand()
+		if enabled {
+			if cur, err := autostartReadValue(); err == nil && strings.TrimSpace(cur) != "" {
+				cmdLine = cur
+			}
+			fmt.Fprintf(out, "开机自启动: 已启用\n命令行: %s\n", cmdLine)
+		} else {
+			fmt.Fprintf(out, "开机自启动: 未启用\n预计命令行: %s\n", cmdLine)
+		}
 		return 0
 	case "logs-path":
 		dir := resolveLogDir(cmd)

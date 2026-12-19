@@ -599,7 +599,7 @@ func TestRoundTripExhaustsAllFourModesBeforeAllModesFailedError(t *testing.T) {
 	}
 }
 
-func TestRoundTripSNIStageRunsBeforeECHStage(t *testing.T) {
+func TestRoundTripProbeStagesOrder(t *testing.T) {
 	host := "stage-order.example.test"
 	clearCachedRoute(host)
 	defer clearCachedRoute(host)
@@ -649,25 +649,39 @@ func TestRoundTripSNIStageRunsBeforeECHStage(t *testing.T) {
 	mu.Lock()
 	got := append([]string(nil), order...)
 	mu.Unlock()
-	if len(got) < 4 {
-		t.Fatalf("probe order = %v, too few attempts", got)
+	stageOf := func(m string) int {
+		switch m {
+		case "sni-front", "sni-none":
+			return 1
+		case "direct", "fragment":
+			return 2
+		case "ech-cf", "ech-self":
+			return 3
+		}
+		return 0
 	}
-	lastSNI, firstOther := -1, -1
+	lastByStage := map[int]int{}
+	firstByStage := map[int]int{}
 	for i, m := range got {
-		if m == "sni-front" || m == "sni-none" {
-			lastSNI = i
-		} else if firstOther == -1 {
-			firstOther = i
+		st := stageOf(m)
+		if st == 0 {
+			t.Fatalf("unexpected mode %q in order %v", m, got)
+		}
+		if _, ok := firstByStage[st]; !ok {
+			firstByStage[st] = i
+		}
+		lastByStage[st] = i
+	}
+	for st := 1; st <= 3; st++ {
+		if _, ok := firstByStage[st]; !ok {
+			t.Fatalf("probe order = %v, missing stage %d modes", got, st)
 		}
 	}
-	if lastSNI == -1 || firstOther == -1 {
-		t.Fatalf("probe order = %v, missing sni or non-sni attempts", got)
+	if lastByStage[1] > firstByStage[2] {
+		t.Errorf("SNI stage (1) must run before direct/fragment stage (2), order = %v", got)
 	}
-	if lastSNI > firstOther {
-		t.Errorf("SNI stage must finish before remaining modes race, order = %v", got)
-	}
-	if got[0] != "sni-front" && got[0] != "sni-none" {
-		t.Errorf("SNI stage must start first, order = %v", got)
+	if lastByStage[2] > firstByStage[3] {
+		t.Errorf("direct/fragment stage (2) must run before ECH stage (3), order = %v", got)
 	}
 }
 

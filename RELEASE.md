@@ -1,3 +1,20 @@
+## v3.11.0
+
+> **本次为 minor 版本**：新增目标域名自带 ECH 的直连通道（`ech-self`）与 Windows 开机自启动选项；多通道探测改为分阶段竞速（SNI 最先、ECH 最后），并修复误拉黑健康 IP、分片合包与 SNI 指纹被 RST 的问题。变更详情见 [changelog/2026-12-20-ech-self-staged-race-autostart.md](changelog/2026-12-20-ech-self-staged-race-autostart.md)。
+
+### Features
+
+- **目标自带 ECH（`ech-self`）**：读取目标域名 HTTPS RR (type=65) 的 `ech=` 配置直连目标 IP，外层 SNI 用 `public_name`、内层用真实域名，指纹用 `utls.HelloGolang`；带 singleflight、5 分钟负缓存与配置缓存，确定性 TLS 拒绝时自动清缓存重取。
+- **多通道分阶段竞速**：`direct / fragment / ech-self / ech-cf / sni-none / sni-front` 六个独立通道；`sni-front + sni-none` 最先并行竞速，`direct + fragment` 其次，带 ECH 的 `ech-cf + ech-self` 单独放最后，避免 `0xfe0d` 触发的 RST 连坐导致全挂；阶段间 500ms 阶梯，当前阶段全挂立即推进，任一成功即返回并取消其余分支。
+- **Windows 开机自启动**：新增 `-autostart`、`-no-autostart`、`-autostart-status` 与托盘勾选菜单；写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ech-proxy` 值（带引号 exe 路径 + `-no-browser`）。
+
+### Fixes
+
+- **不再误拉黑健康 IP**：`client.go` / `h3.go` 仅在 TCP 不可达/超时时 `MarkBadIP`，TLS 协议层拒绝不拉黑同 IP 上其他站点。
+- **SNI 指纹被 RST**：非 ECH 的 uTLS 握手移除预设 GREASE-ECH（`0xfe0d`）；SNI 通道优先使用 `HelloGolang` 指纹，失败再回退 Chrome/Firefox 伪装链。
+- **分片被内核合包**：TLS Record / 纯 TCP 分片之间增加 8ms 发包间隔；`splitClientHelloAtSNI` 兼容首条 ClientHello 后的尾随记录。
+- **回退门禁**：必须穷尽全部本地通道且非 DNS 解析失败才允许回退全局代理，避免提前漏入 `-fallback`。
+
 ## v3.10.0
 
 > **本次为 minor 版本**：全代理模式劫持加固。切断 PAC 二级全局代理 Failover，拆分 DIRECT bypass 与代理 bypass，重构 fragment/sni/ech 探测链并隔离 IP 冷却，清理 Windows 系统代理残留。变更详情见 [changelog/2026-12-01-all-mode-hijack-hardening.md](changelog/2026-12-01-all-mode-hijack-hardening.md)。

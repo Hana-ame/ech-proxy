@@ -1,0 +1,525 @@
+name: CI
+'on':
+  push:
+    branches:
+    - main
+    paths-ignore:
+    - '**.md'
+    - LICENSE
+    - .gitignore
+  pull_request:
+    branches:
+    - main
+    paths-ignore:
+    - '**.md'
+    - LICENSE
+    - .gitignore
+  workflow_dispatch:
+    inputs:
+      build_android:
+        description: Build Android APK artifact
+        type: boolean
+        default: false
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      win: ${{ steps.filter.outputs.win }}
+      flutter: ${{ steps.filter.outputs.flutter }}
+      libech: ${{ steps.filter.outputs.libech }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dorny/paths-filter@v3
+      id: filter
+      with:
+        filters: |
+          go:
+            - '**/*.go'
+            - 'go.mod'
+            - 'go.sum'
+            - '.github/workflows/ci.yml'
+          win:
+            - 'win/**'
+            - 'echproxy/**'
+            - 'certs/**'
+            - 'go.mod'
+            - 'go.sum'
+            - '.github/workflows/ci.yml'
+          flutter:
+            - 'flutter/**'
+            - 'echproxy/ech/**'
+            - 'echproxy/netdial/**'
+            - 'go.mod'
+            - 'go.sum'
+            - '.github/workflows/ci.yml'
+          libech:
+            - 'libech/**'
+            - 'echproxy/ech/**'
+            - 'echproxy/netdial/**'
+            - 'go.mod'
+            - 'go.sum'
+            - '.github/workflows/ci.yml'
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Install dependencies
+      run: go mod download
+    - name: Run go vet across all packages (Linux & Windows targets in parallel)
+      run: |
+        go vet ./... &
+        PID1=$!
+        GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./... &
+        PID2=$!
+        GOOS=windows GOARCH=386   CGO_ENABLED=0 go vet ./... &
+        PID3=$!
+        wait $PID1
+        wait $PID2
+        wait $PID3
+    - name: Validate upstream.json configuration
+      run: go run ./win check -config certs/l.moonchan.xyz/upstream.json
+    - name: Validate remote asset defaults (single source; certs/ is 8443-only)
+      run: |
+        # certs/ 仅归属 8443 方案；ads.js / pac.txt / block.json 一律走远端默认地址。
+        grep -q 'DefaultSiteHost = "4545810.xyz"' echproxy/netdial/netdial.go
+        grep -q '/ads.js"' echproxy/rewrite/adscript.go
+        grep -q '/pac.txt"' echproxy/rewrite/adscript.go
+        grep -q '/bypass.txt"' echproxy/rewrite/adscript.go
+        grep -q '/adult.txt"' echproxy/rewrite/adscript.go
+        grep -q '/block.json"' echproxy/rewrite/adscript.go
+        test ! -e certs/l.moonchan.xyz/ads.js
+        test ! -e certs/l.moonchan.xyz/pac.txt
+        test ! -e certs/l.moonchan.xyz/bypass.txt
+    - name: Validate v3.6.5 invariants (No-DoH 4545810.xyz, ECH-only HTTP/3, direct quic-go)
+      run: |
+        # 4545810.xyz 严禁走 DoH，必须经由 ResolveDefaultSiteHost（系统 DNS -> 一次性回退内置 CF Anycast IP）
+        grep -q 'ResolveDefaultSiteHost' echproxy/netdial/netdial.go
+        grep -q 'ResolveDefaultSiteHost' echproxy/ech/sni.go
+        # HTTP/3 备选方案仅限 ECH 通道，SNI 通道绝不引用 http3 / doECHHTTP3
+        grep -q 'doECHHTTP3' echproxy/ech/client.go
+        ! grep -Eq 'doECHHTTP3|quic-go|http3' echproxy/ech/sni.go
+        # quic-go 必须为 go.mod 直接依赖（非 indirect）
+        grep -Eq '^[[:space:]]+github\.com/quic-go/quic-go v' go.mod
+        ! grep -Eq 'github\.com/quic-go/quic-go v.*// indirect' go.mod
+        # TLS 本地 CA 与敏感域名安全加固不变量
+        grep -q 'MaxPathLenZero:[[:space:]]*true' echproxy/certstore/certstore.go
+        grep -q 'InsecureSkipVerify:[[:space:]]*certCheck != nil' echproxy/netdial/netdial.go
+        grep -q 'DefaultSensitiveBypassDomains' echproxy/rewrite/bypass_defaults.go
+        test -f bypass.txt
+    - name: Run full unit & integration tests with race detector
+      run: go test ./... -race -v -coverprofile=coverage.out
+    - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
+      run: |
+        mkdir -p /tmp/go-win7
+        curl -fsSL -o /tmp/go-win7.zip "https://github.com/XTLS/go-win7/releases/download/patched-1.26.7/go-for-win7-linux-amd64.zip" \
+          || curl -fsSL -o /tmp/go-win7.zip "https://github.com/XTLS/go-win7/releases/latest/download/go-for-win7-linux-amd64.zip"
+        unzip -q /tmp/go-win7.zip -d /tmp/go-win7
+        GO_BIN="$(find /tmp/go-win7 -type f -name go -perm -u+x | head -n1)"
+        if [ -z "$GO_BIN" ]; then
+          echo "::error::Failed to locate go binary in XTLS/go-win7 archive"
+          exit 1
+        fi
+        GO_BIN_DIR="$(dirname "$GO_BIN")"
+        GO_ROOT_DIR="$(dirname "$GO_BIN_DIR")"
+        echo "$GO_BIN_DIR" >> "$GITHUB_PATH"
+        echo "GOROOT=$GO_ROOT_DIR" >> "$GITHUB_ENV"
+        echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+        "$GO_BIN" version
+    - name: Cross-compile verification (Windows 386/amd64/arm64, Linux 386/amd64/arm64, macOS amd64 in parallel)
+      run: |
+        mkdir -p build-check
+        GOOS=windows GOARCH=386   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-windows-386.exe ./win/ &
+        GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-windows-amd64.exe ./win/ &
+        GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-windows-arm64.exe ./win/ &
+        GOOS=linux   GOARCH=386   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-linux-386 ./win/ &
+        GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-linux-amd64 ./win/ &
+        GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-linux-arm64 ./win/ &
+        GOOS=darwin  GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build-check/ech-proxy-darwin-amd64 ./win/ &
+        wait
+        rm -rf build-check
+    - name: CLI tool commands verification (version, check, pac, bypass, help)
+      run: |
+        CGO_ENABLED=0 go build -trimpath -o ./ech-proxy-ci ./win/
+        ./ech-proxy-ci version
+        HELP_OUT="$(./ech-proxy-ci help)"
+        echo "$HELP_OUT" | grep -q -- "-whitelist-url"
+        echo "$HELP_OUT" | grep -q -- "-bypass-url"
+        echo "$HELP_OUT" | grep -q -- "-bypass-file"
+        echo "$HELP_OUT" | grep -q -- "-no-local-bypass"
+        echo "$HELP_OUT" | grep -q -- "-ech-h3"
+        echo "$HELP_OUT" | grep -q -- "-fallback"
+        ./ech-proxy-ci check -config certs/l.moonchan.xyz/upstream.json
+        printf 'claude.ai\n.openai.com\n' > /tmp/ci-bypass.txt
+        ./ech-proxy-ci pac -config certs/l.moonchan.xyz/upstream.json -no-local-pac -bypass-file /tmp/ci-bypass.txt -fallback 127.0.0.1:7890 > /tmp/ci-pac.js
+        grep -q "FindProxyForURL" /tmp/ci-pac.js
+        grep -q "BYPASS_EXACT_HOSTS" /tmp/ci-pac.js
+        grep -q "BYPASS_SUFFIX_RULES" /tmp/ci-pac.js
+        grep -q '"claude.ai"' /tmp/ci-pac.js
+        grep -q '"openai.com"' /tmp/ci-pac.js
+        grep -q 'PROXY 127.0.0.1:7890' /tmp/ci-pac.js
+        rm -rf ./ech-proxy-ci /tmp/ci-bypass.txt /tmp/ci-pac.js
+    - name: Upload coverage report
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage-report
+        path: coverage.out
+    needs:
+    - changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.go == 'true' }}
+  win-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Run go vet and unit tests before packaging
+      run: |
+        go vet ./...
+        grep -q 'DefaultSiteHost = "4545810.xyz"' echproxy/netdial/netdial.go
+        grep -q '/bypass.txt"' echproxy/rewrite/adscript.go
+        ! grep -Eq 'doECHHTTP3|quic-go|http3' echproxy/ech/sni.go
+        go test ./...
+    - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
+      run: |
+        mkdir -p /tmp/go-win7
+        curl -fsSL -o /tmp/go-win7.zip "https://github.com/XTLS/go-win7/releases/download/patched-1.26.7/go-for-win7-linux-amd64.zip" \
+          || curl -fsSL -o /tmp/go-win7.zip "https://github.com/XTLS/go-win7/releases/latest/download/go-for-win7-linux-amd64.zip"
+        unzip -q /tmp/go-win7.zip -d /tmp/go-win7
+        GO_BIN="$(find /tmp/go-win7 -type f -name go -perm -u+x | head -n1)"
+        if [ -z "$GO_BIN" ]; then
+          echo "::error::Failed to locate go binary in XTLS/go-win7 archive"
+          exit 1
+        fi
+        GO_BIN_DIR="$(dirname "$GO_BIN")"
+        GO_ROOT_DIR="$(dirname "$GO_BIN_DIR")"
+        echo "$GO_BIN_DIR" >> "$GITHUB_PATH"
+        echo "GOROOT=$GO_ROOT_DIR" >> "$GITHUB_ENV"
+        echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+        "$GO_BIN" version
+    - name: Build ech-proxy (Windows & Linux, amd64 & 386 in parallel)
+      run: |
+        GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ech-proxy-windows-amd64.exe ./win/ &
+        PID_WIN64=$!
+        GOOS=windows GOARCH=386   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ech-proxy-windows-386.exe ./win/ &
+        PID_WIN32=$!
+        GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ech-proxy-linux-amd64 ./win/ &
+        PID_LNX64=$!
+        GOOS=linux   GOARCH=386   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ech-proxy-linux-386 ./win/ &
+        PID_LNX32=$!
+        wait $PID_WIN64
+        wait $PID_WIN32
+        wait $PID_LNX64
+        wait $PID_LNX32
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: ech-proxy-desktop
+        path: |
+          ech-proxy-windows-amd64.exe
+          ech-proxy-windows-386.exe
+          ech-proxy-linux-amd64
+          ech-proxy-linux-386
+    needs:
+    - changes
+    if: ${{ (github.event_name == 'push' && needs.changes.outputs.win == 'true') || github.event_name == 'workflow_dispatch'
+      }}
+  ffi-contract:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Build c-shared library
+      run: CGO_ENABLED=1 go build -buildmode=c-shared -o libechproxy.so ./flutter/
+    - name: Verify exported FFI symbols
+      run: |
+        missing=0
+        for sym in ECHInit ECHInitWithBootstrap ECHInitReady ECHInitLastError \
+                    ECHSetDohURL ECHGetLogCount ECHGetLog FreeCString \
+                    StartProxy StopProxy GetProxyPort IsEchReady; do
+          if nm -D libechproxy.so | grep -q " ${sym}$"; then
+            echo "ok      ${sym}"
+          else
+            echo "MISSING ${sym}"
+            missing=1
+          fi
+        done
+        if [ "$missing" -ne 0 ]; then
+          echo "::error::exported symbol table does not satisfy the Dart client"
+          exit 1
+        fi
+    - name: Run FFI contract tests
+      run: go test ./flutter/ -v
+    needs:
+    - changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.flutter == 'true' }}
+  libech-contract:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Run libech unit and contract tests
+      run: go test ./libech/... -race -v
+    - name: Build generic libech.so (Linux amd64)
+      run: CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o libech.so ./libech/
+    - name: Verify exported C symbols
+      run: |
+        missing=0
+        for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                    ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                    ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+          if nm -D libech.so | grep -q " ${sym}$"; then
+            echo "ok      ${sym}"
+          else
+            echo "MISSING ${sym}"
+            missing=1
+          fi
+        done
+        if [ "$missing" -ne 0 ]; then
+          echo "::error::libech.so missing required exported symbols"
+          exit 1
+        fi
+    needs:
+    - changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.libech == 'true' }}
+  libech-android:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Cache Android NDK r27
+      uses: actions/cache@v4
+      with:
+        path: /tmp/android-ndk-r27
+        key: android-ndk-r27-linux-x86_64
+    - name: Setup Android NDK
+      run: |
+        NDK_VERSION="r27"
+        if [ ! -d "/tmp/android-ndk-${NDK_VERSION}" ]; then
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /tmp/
+          rm -f /tmp/ndk.zip
+        fi
+        echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Build libech.so for all shipped Android ABIs
+      run: |
+        set -euo pipefail
+        mkdir -p dist-libech
+        # 16 KB page alignment is mandatory for targetSdk >= 35 on arm64/x86_64:
+        # Android refuses to load a native library whose PT_LOAD segments are
+        # aligned to 4 KB. Go's c-shared link does not inherit NDK r27's default,
+        # so it must be set explicitly here (see libech/README note).
+        export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
+        # arm64-v8a is the primary ABI and provides the shared header.
+        CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+          -o dist-libech/libech-android-arm64-v8a.so ./libech/
+        cp dist-libech/libech-android-arm64-v8a.h dist-libech/libech.h
+        rm -f dist-libech/libech-android-arm64-v8a.h
+
+        CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC=armv7a-linux-androideabi21-clang \
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+          -o dist-libech/libech-android-armeabi-v7a.so ./libech/
+
+        CGO_ENABLED=1 GOOS=android GOARCH=amd64 CC=x86_64-linux-android21-clang \
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+          -o dist-libech/libech-android-x86_64.so ./libech/
+        rm -f dist-libech/libech-android-armeabi-v7a.h dist-libech/libech-android-x86_64.h
+
+        ls -lh dist-libech/
+        # Fail loudly here rather than at APK install time on a device.
+        for f in dist-libech/libech-android-arm64-v8a.so \
+                 dist-libech/libech-android-armeabi-v7a.so \
+                 dist-libech/libech-android-x86_64.so \
+                 dist-libech/libech.h; do
+          test -s "$f" || { echo "::error::missing or empty artifact: $f"; exit 1; }
+        done
+    - name: Verify Android .so architecture and exported symbols
+      run: |
+        set -euo pipefail
+        check() {
+          so="$1"; expect="$2"
+          got=$(readelf -h "$so" | awk -F: '/Machine:/{gsub(/^ +/,"",$2); print $2}')
+          case "$expect" in
+            arm64-v8a)   want="AArch64" ;;
+            armeabi-v7a) want="ARM" ;;
+            x86_64)      want="Advanced Micro Devices X86-64" ;;
+          esac
+          if [ "$got" != "$want" ]; then
+            echo "::error::$so is $got, expected $want"
+            exit 1
+          fi
+          echo "ok  $so ($got)"
+          for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                     ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                     ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+            if ! nm -D "$so" 2>/dev/null | grep -q " ${sym}$"; then
+              echo "::error::$so missing exported symbol $sym"
+              exit 1
+            fi
+          done
+          echo "ok  $so exports all required symbols"
+        }
+        check dist-libech/libech-android-arm64-v8a.so arm64-v8a
+        check dist-libech/libech-android-armeabi-v7a.so armeabi-v7a
+        check dist-libech/libech-android-x86_64.so x86_64
+    - name: Verify 16 KB page alignment
+      run: |
+        set -euo pipefail
+        # EVERY PT_LOAD segment must be >= 16 KB, not just the largest one.
+        # Taking the max would pass a library whose text segment is 16 KB but
+        # whose data segment is still 4 KB -- the loader rejects those.
+        for so in dist-libech/libech-android-arm64-v8a.so dist-libech/libech-android-x86_64.so; do
+          segs=$(readelf -lW "$so" | awk '/^  LOAD/{print $NF}')
+          if [ -z "$segs" ]; then
+            echo "::error::could not read PT_LOAD alignment from $so"
+            exit 1
+          fi
+          for align in $segs; do
+            dec=$((align))
+            if [ "$dec" -lt 16384 ]; then
+              echo "::error::$so has PT_LOAD align=$align (< 0x4000); all segments must be 16 KB"
+              exit 1
+            fi
+          done
+          echo "ok  $so all PT_LOAD segments: $(echo $segs | tr '\n' ' ')"
+        done
+    - name: Upload libech Android artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: libech-android
+        path: dist-libech/*
+    needs:
+    - changes
+    - libech-contract
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.libech == 'true' }}
+  android-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 17
+    - name: Cache Android NDK r27
+      id: cache-ndk
+      uses: actions/cache@v4
+      with:
+        path: /tmp/android-ndk-r27
+        key: android-ndk-r27-linux-x86_64
+    - name: Setup Android NDK
+      run: |
+        NDK_VERSION="r27"
+        if [ ! -d "/tmp/android-ndk-${NDK_VERSION}" ]; then
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /tmp/
+          rm -f /tmp/ndk.zip
+        fi
+        echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.26'
+    - name: Write keystore from Secret
+      run: |
+        mkdir -p android
+        echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/release.keystore
+        ls -la android/release.keystore
+    - name: Validate signing secrets
+      env:
+        KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      run: |
+        for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+          if [ -z "${!v}" ]; then
+            echo "::error::Missing GitHub Secret: $v (APK signing credentials must be explicitly configured in Secrets)"
+            exit 1
+          fi
+        done
+        echo "All signing secrets present"
+    - name: Build ECH shared library (arm64)
+      run: |
+        cd android
+        CGO_ENABLED=1 \
+        GOOS=android \
+        GOARCH=arm64 \
+        CC=aarch64-linux-android21-clang \
+        go build -buildmode=c-shared -ldflags="-s -w" -o libechproxy.so .
+        ls -lh libechproxy.so
+    - name: Copy library to Android project
+      run: |
+        mkdir -p android/app/src/main/jniLibs/arm64-v8a
+        cp android/libechproxy.so android/app/src/main/jniLibs/arm64-v8a/
+    - name: Setup Android SDK (runner preinstalled)
+      run: |
+        SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        # Prefer versioned cmdline-tools (e.g. 16.0) to avoid potential latest stub issues on runner
+        SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | grep -v '/latest/' | sort -V | tail -n1)"
+        [ -n "$SDKMANAGER" ] || SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
+        if [ -z "$SDKMANAGER" ]; then
+          echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+          exit 1
+        fi
+        echo "Using sdkmanager: $SDKMANAGER"
+        echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+        yes | "$SDKMANAGER" --licenses >/dev/null || true
+        "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
+    - name: Download Gradle 8.5
+      run: |
+        curl -L -o /tmp/gradle-8.5.zip "https://services.gradle.org/distributions/gradle-8.5-bin.zip"
+        unzip -q /tmp/gradle-8.5.zip -d /tmp/
+        echo "/tmp/gradle-8.5/bin" >> $GITHUB_PATH
+    - name: Generate Gradle Wrapper
+      run: |
+        cd android
+        gradle wrapper --gradle-version 8.5
+    - name: Build APK
+      env:
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'android' }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'release' }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
+        VERSION_NAME: ${{ github.ref_name }}
+      run: |
+        cd android
+        ./gradlew assembleRelease --no-daemon
+        mkdir -p app/build/outputs/apk/release
+        find app/build/outputs/apk -type f -name "ech-proxy-android-*.apk" -exec cp {} app/build/outputs/apk/release/ \;
+    - name: List APK output
+      run: |
+        find android/app/build/outputs -name "*.apk" -type f
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: android-apk
+        path: android/app/build/outputs/apk/release/*.apk
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_android == true }}

@@ -228,7 +228,8 @@ type UpdaterOptions struct {
 	GOOS            string
 	GOARCH          string
 	ChecksumsURL    string
-	DownloadBaseURL string
+	DownloadBaseURL     string
+	ReleasePublicKeyHex string
 	CheckInterval   time.Duration
 	MinBinaryBytes  int
 	FetchFn         func(string) ([]byte, error)
@@ -241,7 +242,8 @@ type Updater struct {
 	goos            string
 	goarch          string
 	checksumsURL    string
-	downloadBaseURL string
+	downloadBaseURL     string
+	releasePubKeyHex    string
 	checkInterval   time.Duration
 	minBinaryBytes  int
 	fetchFn         func(string) ([]byte, error)
@@ -296,13 +298,18 @@ func NewUpdater(opts UpdaterOptions) *Updater {
 	if fetch == nil {
 		fetch = echproxy.FetchBytes
 	}
+	pubKeyHex := strings.TrimSpace(opts.ReleasePublicKeyHex)
+	if pubKeyHex == "" {
+		pubKeyHex = strings.TrimSpace(ReleasePublicKeyHex)
+	}
 
 	u := &Updater{
 		exePath:         exePath,
 		goos:            goos,
 		goarch:          goarch,
 		checksumsURL:    csURL,
-		downloadBaseURL: dlBase,
+		downloadBaseURL:     dlBase,
+		releasePubKeyHex:    pubKeyHex,
 		checkInterval:   interval,
 		minBinaryBytes:  minBytes,
 		fetchFn:         fetch,
@@ -409,6 +416,20 @@ func (u *Updater) CheckAndDownloadOnce() (bool, error) {
 		u.setLastError(err.Error())
 		log.Printf("[Updater] Failed to fetch checksums.txt: %v", err)
 		return false, fmt.Errorf("fetch checksums.txt: %w", err)
+	}
+	if u.releasePubKeyHex != "" {
+		sigURL := u.checksumsURL + ".sig"
+		rawSig, sigErr := u.fetchFn(sigURL)
+		if sigErr != nil {
+			u.setLastError(sigErr.Error())
+			log.Printf("[Updater] Failed to fetch checksums.txt.sig: %v", sigErr)
+			return false, fmt.Errorf("fetch checksums.txt.sig: %w", sigErr)
+		}
+		if verErr := VerifyChecksumsSignature(u.releasePubKeyHex, rawChecksums, rawSig); verErr != nil {
+			u.setLastError(verErr.Error())
+			log.Printf("[Updater] Signature verification failed: %v", verErr)
+			return false, verErr
+		}
 	}
 	checksums := ParseChecksumsTxt(rawChecksums)
 	assetName := u.AssetName()

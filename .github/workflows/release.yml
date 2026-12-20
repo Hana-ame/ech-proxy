@@ -1,281 +1,332 @@
-name: release
-
-on:
+name: Release
+'on':
   push:
-    # GitHub tag filters are globs without character classes and without
-    # anchoring, so no pattern can express "v<digits>.<digits>.<digits>" while
-    # excluding prerelease suffixes: every candidate also matches v1.3.0-rc.1.
-    # The exclusion therefore lives in the job guards below, where it can be
-    # expressed. GoReleaser needs semver tags, which is why they must diverge.
     tags:
-      - "v*"
-
+    - v*
+  workflow_dispatch: {}
+permissions:
+  contents: write
 jobs:
-  # NOTE: desktop binaries + checksums + ech-proxy.443.exe are published solely by
-  # goreleaser.yml (GoReleaser). release.yml owns the Android APKs, the generic
-  # function-based libech shared libraries, and the release notes body.
-
-  # Generic function-based ECH shared libraries (Android ABIs + C header)
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
+      run: |
+        mkdir -p /tmp/go-win7
+        curl -fsSL -o /tmp/go-win7.zip "https://github.com/XTLS/go-win7/releases/download/patched-1.26.7/go-for-win7-linux-amd64.zip" \
+          || curl -fsSL -o /tmp/go-win7.zip "https://github.com/XTLS/go-win7/releases/latest/download/go-for-win7-linux-amd64.zip"
+        unzip -q /tmp/go-win7.zip -d /tmp/go-win7
+        GO_BIN="$(find /tmp/go-win7 -type f -name go -perm -u+x | head -n1)"
+        if [ -z "$GO_BIN" ]; then
+          echo "::error::Failed to locate go binary in XTLS/go-win7 archive"
+          exit 1
+        fi
+        GO_BIN_DIR="$(dirname "$GO_BIN")"
+        GO_ROOT_DIR="$(dirname "$GO_BIN_DIR")"
+        echo "$GO_BIN_DIR" >> "$GITHUB_PATH"
+        echo "GOROOT=$GO_ROOT_DIR" >> "$GITHUB_ENV"
+        echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+        "$GO_BIN" version
+    - name: Install GoReleaser
+      uses: goreleaser/goreleaser-action@v6
+      with:
+        version: ~> v2
+        install-only: true
+    - name: Refuse to run with draft enabled in config
+      run: |
+        if grep -Eq '^[[:space:]]*draft:[[:space:]]*true' .goreleaser.yaml; then
+          echo "::error::.goreleaser.yaml has draft: true; this repository does not produce drafts"
+          exit 1
+        fi
+        echo "draft is disabled"
+    - name: Validate GoReleaser config
+      run: goreleaser check
+    - name: Run GoReleaser
+      uses: goreleaser/goreleaser-action@v6
+      with:
+        version: ~> v2
+        args: release --clean
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Refuse to leave a draft behind
+      if: ${{ github.event_name == 'push' }}
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        draft_tag=$(gh api "repos/${{ github.repository }}/releases" --paginate \
+          --jq '.[] | select(.draft == true) | .tag_name')
+        if [ -n "$draft_tag" ]; then
+          echo "::error::draft release(s) present after a run: $draft_tag"
+          for t in $draft_tag; do
+            gh release edit "$t" --draft=false --repo "${{ github.repository }}"
+          done
+          echo "published the draft(s) above; build marked failed on purpose"
+          exit 1
+        fi
+        echo "no draft releases"
   build-libech-android:
     if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Android NDK
-        run: |
-          NDK_VERSION="r27"
-          curl -L -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+    - uses: actions/checkout@v4
+    - name: Cache Android NDK r27
+      uses: actions/cache@v4
+      with:
+        path: /tmp/android-ndk-r27
+        key: android-ndk-r27-linux-x86_64
+    - name: Setup Android NDK
+      run: |
+        NDK_VERSION="r27"
+        if [ ! -d "/tmp/android-ndk-${NDK_VERSION}" ]; then
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
           unzip -q /tmp/ndk.zip -d /tmp/
-          echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          rm -f /tmp/ndk.zip
+        fi
+        echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Run libech tests
+      run: go test ./libech/... -race -v
+    - name: Build generic libech.so for Android ABIs (arm64-v8a, armeabi-v7a, x86_64)
+      run: |
+        mkdir -p dist-libech
+        # 16 KB page alignment is mandatory for targetSdk >= 35 on arm64/x86_64:
+        # Android refuses to load a native library whose PT_LOAD segments are
+        # aligned to 4 KB. Go's c-shared link does not inherit NDK r27's default,
+        # so it must be set explicitly here.
+        #
+        # The output file is renamed to libech.so by the consumer's workflow, so
+        # pin DT_SONAME to that name: without it, dlopen("libech.so") can miss
+        # the already-loaded library on devices that key on soname.
+        export CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libech.so"
+        CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+          -o dist-libech/libech-android-arm64-v8a.so ./libech/
+        cp dist-libech/libech-android-arm64-v8a.h dist-libech/libech.h
+        rm -f dist-libech/libech-android-arm64-v8a.h
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
+        CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC=armv7a-linux-androideabi21-clang \
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+          -o dist-libech/libech-android-armeabi-v7a.so ./libech/
+        rm -f dist-libech/libech-android-armeabi-v7a.h
 
-      - name: Run libech tests
-        run: go test ./libech/... -race -v
+        CGO_ENABLED=1 GOOS=android GOARCH=amd64 CC=x86_64-linux-android21-clang \
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+          -o dist-libech/libech-android-x86_64.so ./libech/
+        rm -f dist-libech/libech-android-x86_64.h
 
-      - name: Build generic libech.so for Android ABIs (arm64-v8a, armeabi-v7a, x86_64)
-        run: |
-          mkdir -p dist-libech
-          # 16 KB page alignment is mandatory for targetSdk >= 35 on arm64/x86_64:
-          # Android refuses to load a native library whose PT_LOAD segments are
-          # aligned to 4 KB. Go's c-shared link does not inherit NDK r27's default,
-          # so it must be set explicitly here.
-          #
-          # The output file is renamed to libech.so by the consumer's workflow, so
-          # pin DT_SONAME to that name: without it, dlopen("libech.so") can miss
-          # the already-loaded library on devices that key on soname.
-          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libech.so"
-          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=aarch64-linux-android21-clang \
-            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
-            -o dist-libech/libech-android-arm64-v8a.so ./libech/
-          cp dist-libech/libech-android-arm64-v8a.h dist-libech/libech.h
-          rm -f dist-libech/libech-android-arm64-v8a.h
-
-          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC=armv7a-linux-androideabi21-clang \
-            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
-            -o dist-libech/libech-android-armeabi-v7a.so ./libech/
-          rm -f dist-libech/libech-android-armeabi-v7a.h
-
-          CGO_ENABLED=1 GOOS=android GOARCH=amd64 CC=x86_64-linux-android21-clang \
-            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
-            -o dist-libech/libech-android-x86_64.so ./libech/
-          rm -f dist-libech/libech-android-x86_64.h
-
-          ls -lh dist-libech/
-
-      - name: Verify libech Android artifacts before release
-        # The release job publishes whatever was built; assert the two properties
-        # whose absence only shows up as a crash on a real device.
-        run: |
-          set -euo pipefail
-          for so in dist-libech/libech-android-arm64-v8a.so dist-libech/libech-android-x86_64.so; do
-            segs=$(readelf -lW "$so" | awk '/^  LOAD/{print $NF}')
-            if [ -z "$segs" ]; then
-              echo "::error::could not read PT_LOAD alignment from $so"
-              exit 1
-            fi
-            for align in $segs; do
-              if [ "$((align))" -lt 16384 ]; then
-                echo "::error::$so has PT_LOAD align=$align (< 0x4000); all segments must be 16 KB"
-                exit 1
-              fi
-            done
-            soname=$(readelf -d "$so" | awk -F'[][]' '/SONAME/{print $2}')
-            if [ "$soname" != "libech.so" ]; then
-              echo "::error::$so DT_SONAME is '$soname', want 'libech.so'"
-              exit 1
-            fi
-            echo "ok  $so segments=[$(echo $segs | tr '\n' ' ')] soname=$soname"
-          done
-          for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
-                     ECHInit ECHInitLastError ECHInitReady ECHInitSync \
-                     ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
-            if ! nm -D dist-libech/libech-android-arm64-v8a.so | grep -q " ${sym}$"; then
-              echo "::error::missing exported symbol $sym"
+        ls -lh dist-libech/
+    - name: Verify libech Android artifacts before release
+      run: |
+        set -euo pipefail
+        for so in dist-libech/libech-android-arm64-v8a.so dist-libech/libech-android-x86_64.so; do
+          segs=$(readelf -lW "$so" | awk '/^  LOAD/{print $NF}')
+          if [ -z "$segs" ]; then
+            echo "::error::could not read PT_LOAD alignment from $so"
+            exit 1
+          fi
+          for align in $segs; do
+            if [ "$((align))" -lt 16384 ]; then
+              echo "::error::$so has PT_LOAD align=$align (< 0x4000); all segments must be 16 KB"
               exit 1
             fi
           done
-          echo "all libech release checks passed"
-
-      - name: Upload libech Android shared libraries
-        uses: actions/upload-artifact@v4
-        with:
-          name: libech-android
-          path: dist-libech/*
-
-  # Android APK build (Go c-shared + JNI wrapper + Java App)
+          soname=$(readelf -d "$so" | awk -F'[][]' '/SONAME/{print $2}')
+          if [ "$soname" != "libech.so" ]; then
+            echo "::error::$so DT_SONAME is '$soname', want 'libech.so'"
+            exit 1
+          fi
+          echo "ok  $so segments=[$(echo $segs | tr '\n' ' ')] soname=$soname"
+        done
+        for sym in ECHDoRequest ECHFreeBytes ECHFreeString ECHGetLog ECHGetLogCount \
+                   ECHInit ECHInitLastError ECHInitReady ECHInitSync \
+                   ECHSetDoHConfig ECHSetDohURL ECHSetIPMode; do
+          if ! nm -D dist-libech/libech-android-arm64-v8a.so | grep -q " ${sym}$"; then
+            echo "::error::missing exported symbol $sym"
+            exit 1
+          fi
+        done
+        echo "all libech release checks passed"
+    - name: Upload libech Android shared libraries
+      uses: actions/upload-artifact@v4
+      with:
+        name: libech-android
+        path: dist-libech/*
+    needs:
+    - goreleaser
   build-android:
     if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Setup Android NDK
-        run: |
-          NDK_VERSION="r27"
-          curl -L -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+    - uses: actions/checkout@v4
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 17
+    - name: Cache Android NDK r27
+      uses: actions/cache@v4
+      with:
+        path: /tmp/android-ndk-r27
+        key: android-ndk-r27-linux-x86_64
+    - name: Setup Android NDK
+      run: |
+        NDK_VERSION="r27"
+        if [ ! -d "/tmp/android-ndk-${NDK_VERSION}" ]; then
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
           unzip -q /tmp/ndk.zip -d /tmp/
-          echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-          cache: true
-
-      - name: Build ECH shared library (arm64)
-        run: |
-          cd android
-          CGO_ENABLED=1 \
-          GOOS=android \
-          GOARCH=arm64 \
-          CC=aarch64-linux-android21-clang \
-          go build -buildmode=c-shared -ldflags="-s -w" -o libechproxy.so .
-          ls -lh libechproxy.so
-
-      - name: Copy library to Android project
-        run: |
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp android/libechproxy.so android/app/src/main/jniLibs/arm64-v8a/
-
-      - name: Write keystore from Secret
-        run: |
-          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "::error::Missing GitHub Secret: KEYSTORE_BASE64"
-            exit 1
-          fi
-          mkdir -p android
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/release.keystore
-          test -s android/release.keystore
-          echo "Keystore written: $(wc -c < android/release.keystore) bytes"
-
-      # ubuntu-latest runner preinstalls Android SDK and cmdline-tools, but sdkmanager is not in PATH.
-      # android-actions/setup-android@v3 executes `sdkmanager tools`, which Google removed
-      # as obsolete from the SDK repository. Therefore, use preinstalled sdkmanager directly.
-      - name: Setup Android SDK (runner preinstalled)
-        run: |
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          # Prefer versioned cmdline-tools (e.g. 16.0) to avoid potential latest stub issues on runner
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | grep -v '/latest/' | sort -V | tail -n1)"
-          [ -n "$SDKMANAGER" ] || SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
-            exit 1
-          fi
-          echo "Using sdkmanager: $SDKMANAGER"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Download Gradle 8.5
-        run: |
-          curl -L -o /tmp/gradle-8.5.zip "https://services.gradle.org/distributions/gradle-8.5-bin.zip"
-          unzip -q /tmp/gradle-8.5.zip -d /tmp/
-          echo "/tmp/gradle-8.5/bin" >> $GITHUB_PATH
-
-      - name: Generate Gradle Wrapper
-        run: |
-          cd android
-          gradle wrapper --gradle-version 8.5
-
-      - name: Build APK
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'android' }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'release' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
-          VERSION_NAME: ${{ github.ref_name }}
-        run: |
-          cd android
-          ./gradlew assembleRelease --no-daemon
-          mkdir -p app/build/outputs/apk/release
-          find app/build/outputs/apk -type f -name "ech-proxy-android-*.apk" -exec cp {} app/build/outputs/apk/release/ \;
-
-      - name: List APK output
-        run: |
-          find android/app/build/outputs -name "*.apk" -type f
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-apk
-          path: android/app/build/outputs/apk/release/*.apk
-
+          rm -f /tmp/ndk.zip
+        fi
+        echo "/tmp/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.26'
+        cache: true
+    - name: Build ECH shared library (arm64)
+      run: |
+        cd android
+        CGO_ENABLED=1 \
+        GOOS=android \
+        GOARCH=arm64 \
+        CC=aarch64-linux-android21-clang \
+        go build -buildmode=c-shared -ldflags="-s -w" -o libechproxy.so .
+        ls -lh libechproxy.so
+    - name: Copy library to Android project
+      run: |
+        mkdir -p android/app/src/main/jniLibs/arm64-v8a
+        cp android/libechproxy.so android/app/src/main/jniLibs/arm64-v8a/
+    - name: Write keystore from Secret
+      run: |
+        if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+          echo "::error::Missing GitHub Secret: KEYSTORE_BASE64"
+          exit 1
+        fi
+        mkdir -p android
+        echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/release.keystore
+        test -s android/release.keystore
+        echo "Keystore written: $(wc -c < android/release.keystore) bytes"
+    - name: Setup Android SDK (runner preinstalled)
+      run: |
+        SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        # Prefer versioned cmdline-tools (e.g. 16.0) to avoid potential latest stub issues on runner
+        SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | grep -v '/latest/' | sort -V | tail -n1)"
+        [ -n "$SDKMANAGER" ] || SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
+        if [ -z "$SDKMANAGER" ]; then
+          echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+          exit 1
+        fi
+        echo "Using sdkmanager: $SDKMANAGER"
+        echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+        yes | "$SDKMANAGER" --licenses >/dev/null || true
+        "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
+    - name: Download Gradle 8.5
+      run: |
+        curl -L -o /tmp/gradle-8.5.zip "https://services.gradle.org/distributions/gradle-8.5-bin.zip"
+        unzip -q /tmp/gradle-8.5.zip -d /tmp/
+        echo "/tmp/gradle-8.5/bin" >> $GITHUB_PATH
+    - name: Generate Gradle Wrapper
+      run: |
+        cd android
+        gradle wrapper --gradle-version 8.5
+    - name: Build APK
+      env:
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'android' }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'release' }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
+        VERSION_NAME: ${{ github.ref_name }}
+      run: |
+        cd android
+        ./gradlew assembleRelease --no-daemon
+        mkdir -p app/build/outputs/apk/release
+        find app/build/outputs/apk -type f -name "ech-proxy-android-*.apk" -exec cp {} app/build/outputs/apk/release/ \;
+    - name: List APK output
+      run: |
+        find android/app/build/outputs -name "*.apk" -type f
+    - name: Upload APK artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: android-apk
+        path: android/app/build/outputs/apk/release/*.apk
+    needs:
+    - goreleaser
   release:
     if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
-    needs: [build-android, build-libech-android]
+    needs:
+    - goreleaser
+    - build-libech-android
+    - build-android
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: "*"
-          path: dist
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: '*'
+        path: dist
+    - name: Create release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        {
+          echo "## Executable Features"
+          cat RELEASE.md 2>/dev/null || true
+          echo "## Generic ECH Shared Libraries (libech)"
+          echo "Function-based C-shared libraries (no local server required) for Android JNI / FFI consumers:"
+          echo '- `libech-android-arm64-v8a.so`'
+          echo '- `libech-android-armeabi-v7a.so`'
+          echo '- `libech-android-x86_64.so`'
+          echo '- `libech.h`'
+          echo "## Android APKs"
+          echo "Two versions of the Android APK are provided in this release:"
+          echo '- **Standard (`ech-proxy-android-<version>.apk`)**: Background-safe with Foreground Service & WakeLock (exempt from Android 11+ Cached Apps Freezer and Doze mode).'
+          echo '- **Lite / No-Perm (`ech-proxy-android-lite-<version>.apk`)**: Zero runtime permissions required, no notifications or background service.'
+        } > release_body.md
 
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "## Executable Features"
-            cat RELEASE.md 2>/dev/null || true
-            echo "## Generic ECH Shared Libraries (libech)"
-            echo "Function-based C-shared libraries (no local server required) for Android JNI / FFI consumers:"
-            echo '- `libech-android-arm64-v8a.so`'
-            echo '- `libech-android-armeabi-v7a.so`'
-            echo '- `libech-android-x86_64.so`'
-            echo '- `libech.h`'
-            echo "## Android APKs"
-            echo "Two versions of the Android APK are provided in this release:"
-            echo '- **Standard (`ech-proxy-android-<version>.apk`)**: Background-safe with Foreground Service & WakeLock (exempt from Android 11+ Cached Apps Freezer and Doze mode).'
-            echo '- **Lite / No-Perm (`ech-proxy-android-lite-<version>.apk`)**: Zero runtime permissions required, no notifications or background service.'
-          } > release_body.md
-
-          # Wait up to 5 minutes for GoReleaser (goreleaser.yml) to create and publish the release first.
-          # GoReleaser compiles desktop binaries (~3.5m) and publishes the tag.
-          # Waiting avoids concurrent release creation race conditions (HTTP 422 tag_name already_exists).
-          echo "Waiting for GoReleaser to publish release ${{ github.ref_name }}..."
-          RELEASE_FOUND=0
-          for i in $(seq 1 30); do
-            if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              echo "Published release ${{ github.ref_name }} found!"
-              RELEASE_FOUND=1
-              break
-            fi
-            sleep 10
-          done
-
-          if [ "$RELEASE_FOUND" -eq 0 ]; then
-            echo "GoReleaser did not publish within timeout; creating release as fallback..."
-            gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --notes-file release_body.md || true
+        # Wait up to 5 minutes for GoReleaser (goreleaser.yml) to create and publish the release first.
+        # GoReleaser compiles desktop binaries (~3.5m) and publishes the tag.
+        # Waiting avoids concurrent release creation race conditions (HTTP 422 tag_name already_exists).
+        echo "Waiting for GoReleaser to publish release ${{ github.ref_name }}..."
+        RELEASE_FOUND=0
+        for i in $(seq 1 30); do
+          if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Published release ${{ github.ref_name }} found!"
+            RELEASE_FOUND=1
+            break
           fi
+          sleep 10
+        done
 
-          # Update release title and notes to include feature notes and Android APK documentation
-          gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --notes-file release_body.md || true
+        if [ "$RELEASE_FOUND" -eq 0 ]; then
+          echo "GoReleaser did not publish within timeout; creating release as fallback..."
+          gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --notes-file release_body.md || true
+        fi
 
-      - name: Upload assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          find dist -type f | while read -r f; do
-            filename=$(basename "$f")
-            label="${filename}"
-            echo "Uploading: $label"
-            # Never overwrite an asset that already exists in a published release.
-            # On a re-run for the same tag the upload fails with "already exists";
-            # keep the existing asset and warn instead of replacing it.
-            gh release upload "${{ github.ref_name }}" "${f}#${label}" --repo "${{ github.repository }}" || \
-              echo "::warning::asset already exists for ${{ github.ref_name }}: $label (existing asset kept)"
-          done
+        # Update release title and notes to include feature notes and Android APK documentation
+        gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --notes-file release_body.md || true
+    - name: Upload assets
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        find dist -type f | while read -r f; do
+          filename=$(basename "$f")
+          label="${filename}"
+          echo "Uploading: $label"
+          # Never overwrite an asset that already exists in a published release.
+          # On a re-run for the same tag the upload fails with "already exists";
+          # keep the existing asset and warn instead of replacing it.
+          gh release upload "${{ github.ref_name }}" "${f}#${label}" --repo "${{ github.repository }}" || \
+            echo "::warning::asset already exists for ${{ github.ref_name }}: $label (existing asset kept)"
+        done

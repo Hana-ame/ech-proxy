@@ -391,7 +391,7 @@ func (tc *TrayController) MenuItems() []TrayMenuItem {
 		{ID: TrayCmdUninstallCA, Title: "卸载本地 CA 根证书 (Uninstall CA)"},
 		{Separator: true},
 		{ID: TrayCmdCheckUpdate, Title: updateTitle, Checked: updateChecked},
-		{ID: TrayCmdOpenFeedback, Title: "反馈 (" + feedbackURL + ")"},
+		{ID: TrayCmdOpenFeedback, Title: "聊天与反馈 (" + feedbackURL + ")"},
 		{ID: TrayCmdCopyPACURL, Title: "复制 PAC 地址 (Copy PAC URL)"},
 		{ID: TrayCmdDumpMemory, Title: "转储内存诊断 (Dump Memory)"},
 		{ID: TrayCmdOpenLogs, Title: "打开本地日志目录 (问题排查/上传日志)"},

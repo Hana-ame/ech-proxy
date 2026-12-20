@@ -322,12 +322,12 @@ func TestTrayControllerMenuRefinementsUninstallCAAndUpdate(t *testing.T) {
 			t.Errorf("tray menu must hide ad settings, found: %q", it.Title)
 		}
 		if strings.Contains(it.Title, "打开 Web 门户") {
-			t.Errorf("tray menu should replace 打开门户 with 反馈, found: %q", it.Title)
+			t.Errorf("tray menu should replace 打开门户 with 聊天与反馈, found: %q", it.Title)
 		}
 	}
 	joined := strings.Join(titles, " | ")
 	for _, mustHave := range []string{
-		"反馈 (https://chatto.4545810.xyz)",
+		"聊天与反馈 (https://chatto.4545810.xyz)",
 		"强制 v4 出口",
 		"强制 v6 出口",
 		"双端出口",

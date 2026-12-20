@@ -1,3 +1,11 @@
+## v3.11.1
+
+> **本次为 patch 版本**：仅将 Windows 托盘右键菜单中的“反馈 (https://chatto.4545810.xyz)”更名为“聊天与反馈 (https://chatto.4545810.xyz)”，功能与链接不变。变更详情见 [changelog/2026-12-20-tray-feedback-label.md](changelog/2026-12-20-tray-feedback-label.md)。
+
+### Fixes
+
+- **托盘菜单文案**：`win/tray.go` 中 `TrayCmdOpenFeedback` 菜单标题由 `反馈 (<url>)` 改为 `聊天与反馈 (<url>)`，同步更新 README 菜单说明与 `win/main_test.go` 断言；点击仍打开 `https://chatto.4545810.xyz`。
+
 ## v3.11.0
 
 > **本次为 minor 版本**：新增目标域名自带 ECH 的直连通道（`ech-self`）与 Windows 开机自启动选项；多通道探测改为分阶段竞速（SNI 最先、ECH 最后），并修复误拉黑健康 IP、分片合包与 SNI 指纹被 RST 的问题。变更详情见 [changelog/2026-12-20-ech-self-staged-race-autostart.md](changelog/2026-12-20-ech-self-staged-race-autostart.md)。

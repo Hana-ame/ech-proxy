@@ -49,10 +49,36 @@ var multiPartPublicSuffixes = map[string]bool{
 	"com.sg": true, "com.my": true, "co.nz": true, "com.br": true,
 }
 
+// validateCertSource 校验证书/私钥来源 URL：仅允许 https://、file:// 与本地路径。
+// 明文 http:// 或其他 scheme 一律拒绝：8443 门户方案会通过该来源加载证书与私钥，
+// 明文通道可被中间人篡改并注入任意证书，等于把门户 TLS 身份交给网络攻击者。
+func validateCertSource(raw, kind string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fmt.Errorf("missing %s in config", kind)
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") {
+		return fmt.Errorf("%s must not use plaintext http:// (got %q)", kind, raw)
+	}
+	if i := strings.Index(s, "://"); i >= 0 {
+		switch lower[:i] {
+		case "https", "file":
+			return nil
+		default:
+			return fmt.Errorf("%s unsupported scheme %q (only https://, file:// or a local path is allowed)", kind, lower[:i])
+		}
+	}
+	return nil
+}
+
 // LoadRemoteCert 加载 8443 方案专属的公网真实证书（远端拉取失败时可静默回退至本地 certs/l.moonchan.xyz/）。
 func LoadRemoteCert(certPath, keyPath string) (*tls.Certificate, error) {
-	if certPath == "" || keyPath == "" {
-		return nil, errors.New("missing cert_path or key_path in config")
+	if err := validateCertSource(certPath, "cert_path"); err != nil {
+		return nil, err
+	}
+	if err := validateCertSource(keyPath, "key_path"); err != nil {
+		return nil, err
 	}
 	certPEM, err := netdial.FetchBytes(certPath)
 	if err != nil {

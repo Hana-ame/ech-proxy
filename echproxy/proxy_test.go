@@ -234,6 +234,7 @@ func TestUnifiedWhitelistPACAndAdultAdInjection(t *testing.T) {
 	recLog := httptest.NewRecorder()
 	reqLog := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8443/debug/log?download=1", nil)
 	reqLog.Host = "127.0.0.1:8443"
+	reqLog.RemoteAddr = "127.0.0.1:54321"
 	engine.ServeHTTP(recLog, reqLog)
 	if recLog.Code != http.StatusOK || !strings.Contains(recLog.Body.String(), "diagnostic log line 1") {
 		t.Errorf("/debug/log unexpected response: code=%d body=%q", recLog.Code, recLog.Body.String())

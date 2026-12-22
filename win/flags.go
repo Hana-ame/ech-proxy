@@ -92,6 +92,8 @@ func FlagOverviewText() string {
                         客户端无需装 CA / 不改系统代理，用 ?proxy_host=<域名>（或 X-Host 头 /
                         params base64 JSON）指定目标，proxy_scheme/proxy_referer/proxy_cookie 覆盖请求头；
                         上游请求全部经 fragment/sni/ech 转发，直连被封时同样回落 -fallback。
+                        安全边界：监听非回环地址（如 0.0.0.0:8080 / :8080）时必须同时配置
+                        -token 或 -user/-pass，否则拒绝启动；回环地址（127.0.0.1/localhost/::1）可不带认证。
                         例：curl "http://127.0.0.1:8080/" -H "X-Host: example.com"
     -autostart          启用开机自启动（写入当前用户 Run 项）
     -no-autostart       禁用开机自启动（删除 Run 项）

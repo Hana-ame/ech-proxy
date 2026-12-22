@@ -197,3 +197,38 @@ func TestLoadLeafSelfHealsOnMismatchedKeyPair(t *testing.T) {
 		t.Fatalf("expected valid re-issued leaf chain after self-heal")
 	}
 }
+
+// TestCertSourceValidationRejectsInsecureURLs 验证 8443 门户的 cert_path/key_path
+// 不允许明文 http:// 或未知 scheme（HTTPS / file:// / 本地路径仍然允许）。
+func TestCertSourceValidationRejectsInsecureURLs(t *testing.T) {
+	valid := []string{
+		"https://proxy.moonchan.xyz/cert.pem?proxy_host=raw.githubusercontent.com",
+		"file:///tmp/cert.pem",
+		"/etc/ech-proxy/fullchain.cer",
+		`C:\ech-proxy\fullchain.cer`,
+	}
+	for _, u := range valid {
+		if err := validateCertSource(u, "cert_path"); err != nil {
+			t.Errorf("validateCertSource(%q) unexpectedly rejected: %v", u, err)
+		}
+	}
+	invalid := []string{
+		"",
+		"   ",
+		"http://example.com/cert.pem",
+		"HTTP://example.com/cert.pem",
+		"ftp://example.com/cert.pem",
+		"gopher://example.com/cert.pem",
+	}
+	for _, u := range invalid {
+		if err := validateCertSource(u, "cert_path"); err == nil {
+			t.Errorf("validateCertSource(%q) should be rejected", u)
+		}
+	}
+	if _, err := LoadRemoteCert("http://example.com/fullchain.cer", "https://example.com/privkey.pem"); err == nil {
+		t.Fatal("LoadRemoteCert must reject plaintext http:// cert_path")
+	}
+	if _, err := LoadRemoteCert("https://example.com/fullchain.cer", "http://example.com/privkey.pem"); err == nil {
+		t.Fatal("LoadRemoteCert must reject plaintext http:// key_path")
+	}
+}

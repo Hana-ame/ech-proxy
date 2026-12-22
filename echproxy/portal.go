@@ -96,7 +96,7 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 			c.String(http.StatusOK, "/* ech-proxy ads.js is skipped (--skip-ad-script) */\n")
 			return
 		}
-		if c.Query("refresh") == "1" && isPortalOrLocalAdminHost(netdial.CleanHost(c.Request.Host)) {
+		if c.Query("refresh") == "1" && adminRequestAllowed(c, opts.Auth) {
 			_, _ = opts.AdScript.RefreshOnce()
 		}
 		c.Data(http.StatusOK, "application/javascript; charset=utf-8", opts.AdScript.ScriptBytes())
@@ -105,6 +105,11 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 	r.GET("/__ech_proxy__/ad_script.js", serveAdScriptEndpoint)
 
 	r.GET("/debug/log", func(c *gin.Context) {
+		// 管理/诊断端点仅允许回环客户端或通过认证的远程客户端访问，避免公网门户无鉴权泄露日志。
+		if !adminRequestAllowed(c, opts.Auth) {
+			c.String(http.StatusNotFound, "not found")
+			return
+		}
 		logMgr := opts.Logger
 		if logMgr == nil {
 			logMgr = logger.Default()
@@ -137,6 +142,10 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 	})
 
 	r.GET("/statusz", func(c *gin.Context) {
+		if !adminRequestAllowed(c, opts.Auth) {
+			c.String(http.StatusNotFound, "not found")
+			return
+		}
 		caPath, caValid := "", ""
 		if opts.CertStore != nil {
 			caPath = opts.CertStore.CAPath()
@@ -290,6 +299,28 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 func isPortalOrLocalAdminHost(host string) bool {
 	h := netdial.CleanHost(host)
 	return h == indexHost || h == "localhost" || h == "127.0.0.1" || h == "::1" || net.ParseIP(h) != nil
+}
+
+// adminRequestAllowed 判定管理/诊断类端点是否允许当前请求访问：
+//   - 回环客户端（本机托盘、CLI、本机浏览器）始终允许；
+//   - 非回环客户端只有在配置了认证（-token 或 -user/-pass）且校验通过时才允许。
+//
+// 背景：8443 门户方案可以绑定公网地址并提供真实证书，此时 /statusz 与 /debug/log
+// 若只做 Host 判定，任何公网访问者都能读取运行状态与完整日志。这里默认拒绝匿名远程访问，
+// 返回 404 避免暴露端点存在性。若门户前挂同机反代（如 cloudflared），需在反代层限制这些路径。
+func adminRequestAllowed(c *gin.Context, auth *AuthConfig) bool {
+	if c == nil {
+		return false
+	}
+	clientIP := c.ClientIP()
+	if ip := net.ParseIP(clientIP); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	if auth != nil && auth.Enabled() {
+		ok, err := auth.Check(c.Request, clientIP)
+		return err == nil && ok
+	}
+	return false
 }
 
 func corsMiddleware() gin.HandlerFunc {

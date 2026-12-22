@@ -63,6 +63,7 @@ func TestProxyPACUsesLocalPACTxt(t *testing.T) {
 	recZ := httptest.NewRecorder()
 	reqZ := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8443/statusz", nil)
 	reqZ.Host = "127.0.0.1:8443"
+	reqZ.RemoteAddr = "127.0.0.1:54321"
 	engine.ServeHTTP(recZ, reqZ)
 	body := recZ.Body.String()
 	if !strings.Contains(body, `"whitelist_kind":"local-pac"`) {

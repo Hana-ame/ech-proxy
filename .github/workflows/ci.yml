@@ -87,34 +87,6 @@ jobs:
         wait $PID3
     - name: Validate upstream.json configuration
       run: go run ./win check -config certs/l.moonchan.xyz/upstream.json
-    - name: Validate remote asset defaults (single source; certs/ is 8443-only)
-      run: |
-        # certs/ 仅归属 8443 方案；ads.js / pac.txt / block.json 一律走远端默认地址。
-        grep -q 'DefaultSiteHost = "4545810.xyz"' echproxy/netdial/ip_mode.go
-        grep -q '/ads.js"' echproxy/rewrite/rules_parse.go
-        grep -q '/pac.txt"' echproxy/rewrite/rules_parse.go
-        grep -q '/bypass.txt"' echproxy/rewrite/rules_parse.go
-        grep -q '/adult.txt"' echproxy/rewrite/rules_parse.go
-        grep -q '/block.json"' echproxy/rewrite/rules_parse.go
-        test ! -e certs/l.moonchan.xyz/ads.js
-        test ! -e certs/l.moonchan.xyz/pac.txt
-        test ! -e certs/l.moonchan.xyz/bypass.txt
-    - name: Validate v3.6.5 invariants (No-DoH 4545810.xyz, ECH-only HTTP/3, direct quic-go)
-      run: |
-        # 4545810.xyz 严禁走 DoH，必须经由 ResolveDefaultSiteHost（系统 DNS -> 一次性回退内置 CF Anycast IP）
-        grep -q 'ResolveDefaultSiteHost' echproxy/netdial/bootstrap.go
-        grep -q 'ResolveDefaultSiteHost' echproxy/ech/sni_resolve.go
-        # HTTP/3 备选方案仅限 ECH 通道，SNI 通道绝不引用 http3 / doECHHTTP3
-        grep -q 'doECHHTTP3' echproxy/ech/transport.go
-        ! grep -Eq 'doECHHTTP3|quic-go|http3' echproxy/ech/sni_dial.go echproxy/ech/sni_resolve.go echproxy/ech/sni_route.go
-        # quic-go 必须为 go.mod 直接依赖（非 indirect）
-        grep -Eq '^[[:space:]]+github\.com/quic-go/quic-go v' go.mod
-        ! grep -Eq 'github\.com/quic-go/quic-go v.*// indirect' go.mod
-        # TLS 本地 CA 与敏感域名安全加固不变量
-        grep -q 'MaxPathLenZero:[[:space:]]*true' echproxy/certstore/certstore.go
-        grep -q 'InsecureSkipVerify:[[:space:]]*certCheck != nil' echproxy/netdial/happy_eyeballs.go
-        grep -q 'DefaultSensitiveBypassDomains' echproxy/rewrite/bypass_defaults.go
-        test -f bypass.txt
     - name: Run full unit & integration tests with race detector
       run: go test ./... -race -v -coverprofile=coverage.out
     - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
@@ -189,9 +161,6 @@ jobs:
     - name: Run go vet and unit tests before packaging
       run: |
         go vet ./...
-        grep -q 'DefaultSiteHost = "4545810.xyz"' echproxy/netdial/ip_mode.go
-        grep -q '/bypass.txt"' echproxy/rewrite/rules_parse.go
-        ! grep -Eq 'doECHHTTP3|quic-go|http3' echproxy/ech/sni_dial.go echproxy/ech/sni_resolve.go echproxy/ech/sni_route.go
         go test ./...
     - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
       run: |

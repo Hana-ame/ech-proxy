@@ -18,7 +18,7 @@
 >
 > 仓库中保留的 `certs/*`（含 `certs/l.moonchan.xyz/`）为有意提交的测试/历史参考文件，**不作为安全审计或代码审查的考察项目**。
 >
-> 安全模型、管理端点鉴权规则、`-proxy-server` 绑定认证要求与远端脚本/证书信任边界见 [docs/SECURITY.md](docs/SECURITY.md)。
+> 安全模型、管理端点鉴权规则与远端脚本/证书信任边界见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ---
 

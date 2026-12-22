@@ -392,25 +392,6 @@ func rewriteProxyLocation(location, proxyHost, clientScheme, curHost, curScheme,
 	return out.String()
 }
 
-// isLoopbackListenAddr 判断监听地址是否只绑定回环接口：
-// localhost、127.0.0.0/8、::1 视为回环；":8080"、0.0.0.0:8080、局域网/公网地址均非回环。
-func isLoopbackListenAddr(addr string) bool {
-	s := strings.TrimSpace(addr)
-	host, _, err := net.SplitHostPort(s)
-	if err != nil {
-		host = strings.Trim(s, "[]")
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 // ServeProxyServer 在独立端口上启动 api-pack proxy_host 兼容出口（明文 HTTP + CONNECT）。
 // 返回 *http.Server 供 Shutdown/Close 统一收口；addr 为空时不启动并返回 (nil, nil)。
 func ServeProxyServer(opts ProxyServerOptions) (*http.Server, net.Listener, error) {
@@ -420,11 +401,6 @@ func ServeProxyServer(opts ProxyServerOptions) (*http.Server, net.Listener, erro
 	}
 	if netdial.IsPort443(addr) {
 		return nil, nil, fmt.Errorf("proxy-server exit refuses to listen on port 443 (%s)", addr)
-	}
-	// 安全边界：该出口按设计回显任意 Origin（api-pack 兼容），且支持无凭据 CONNECT。
-	// 监听非回环地址时必须启用 -token 或 -user/-pass，否则等于把本机代理开放给同网段/公网。
-	if !isLoopbackListenAddr(addr) && (opts.Auth == nil || !opts.Auth.Enabled()) {
-		return nil, nil, fmt.Errorf("proxy-server refuses to listen on non-loopback address %q without authentication (set -token or -user/-pass)", addr)
 	}
 
 	handler := newProxyServerHandler(opts)

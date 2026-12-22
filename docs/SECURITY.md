@@ -27,8 +27,6 @@
 
 ## 3. `-proxy-server` 额外出口
 
-- 监听回环地址（`127.0.0.1` / `localhost` / `[::1]`）时可无认证运行（本机使用）。
-- **监听非回环地址（如 `0.0.0.0:8080`、`:8080`）时必须配置 `-token` 或 `-user/-pass`，否则 `ServeProxyServer` 直接拒绝启动**，避免把带回显任意 Origin CORS 的代理开放给同网段/公网。
 - 该出口 HTTP 路径只接受域名目标（拒绝 IP / 裸主机名），CONNECT 禁止私有/保留地址，绝不回写 `Access-Control-Allow-Credentials`。
 
 ## 4. 远端证书与私钥来源（8443 门户方案）

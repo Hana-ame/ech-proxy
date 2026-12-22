@@ -1,7 +1,6 @@
 package echproxy
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -90,39 +89,5 @@ func TestAdminEndpointsAllowAuthenticatedRemote(t *testing.T) {
 	// 回环客户端即使配置了认证也无需额外带凭据（托盘/本机浏览器行为不变）。
 	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/statusz", "127.0.0.1:8443", "127.0.0.1:45678", nil); rec.Code != http.StatusOK {
 		t.Fatalf("loopback /statusz with auth configured = %d, want 200", rec.Code)
-	}
-}
-
-// TestProxyServerRefusesNonLoopbackWithoutAuth 验证 -proxy-server 绑定非回环地址时必须配置认证。
-func TestProxyServerRefusesNonLoopbackWithoutAuth(t *testing.T) {
-	if _, ln, err := ServeProxyServer(ProxyServerOptions{Addr: "0.0.0.0:0"}); err == nil {
-		if ln != nil {
-			_ = ln.Close()
-		}
-		t.Fatal("ServeProxyServer on 0.0.0.0 without auth should be refused")
-	}
-	if _, ln, err := ServeProxyServer(ProxyServerOptions{Addr: ":0"}); err == nil {
-		if ln != nil {
-			_ = ln.Close()
-		}
-		t.Fatal("ServeProxyServer on :0 without auth should be refused")
-	}
-	if ps, ln, err := ServeProxyServer(ProxyServerOptions{Addr: "127.0.0.1:0"}); err != nil {
-		t.Fatalf("ServeProxyServer on loopback without auth should be allowed, got: %v", err)
-	} else if ps != nil {
-		_ = ps.Shutdown(context.Background())
-		_ = ln.Close()
-	}
-	if ps, ln, err := ServeProxyServer(ProxyServerOptions{Addr: "0.0.0.0:0", Auth: &AuthConfig{Token: "t"}}); err != nil {
-		t.Fatalf("ServeProxyServer on 0.0.0.0 with auth should be allowed, got: %v", err)
-	} else if ps != nil {
-		_ = ps.Shutdown(context.Background())
-		_ = ln.Close()
-	}
-	if !isLoopbackListenAddr("127.0.0.1:8080") || !isLoopbackListenAddr("localhost:8080") || !isLoopbackListenAddr("[::1]:8080") {
-		t.Fatal("loopback listen addresses should be detected as loopback")
-	}
-	if isLoopbackListenAddr("0.0.0.0:8080") || isLoopbackListenAddr(":8080") || isLoopbackListenAddr("192.168.1.5:8080") {
-		t.Fatal("non-loopback listen addresses must not be treated as loopback")
 	}
 }

@@ -25,6 +25,7 @@ const (
 	ConnectModeAuto   = "auto"
 	ConnectModeMITM   = "mitm"
 	ConnectModeTunnel = "tunnel"
+	ConnectModeNoMITM = "nomitm"
 )
 
 type AuthConfig struct {
@@ -229,4 +230,25 @@ func (l *TunnelLimiter) Stats() (active int, perPeerMax int, globalMax int) {
 		return 0, 0, 0
 	}
 	return int(l.globalCur.Load()), l.PerPeerMax, l.GlobalMax
+}
+
+// CheckCredentials 校验 SOCKS5 RFC 1929 用户名/密码（也支持将 Token 作为密码或用户名传入）。
+func (a *AuthConfig) CheckCredentials(username, password string) bool {
+	if !a.Enabled() {
+		return true
+	}
+	if a.Username != "" || a.Password != "" {
+		uOK := subtle.ConstantTimeCompare([]byte(username), []byte(a.Username)) == 1
+		pOK := subtle.ConstantTimeCompare([]byte(password), []byte(a.Password)) == 1
+		if uOK && pOK {
+			return true
+		}
+	}
+	if a.Token != "" {
+		if subtle.ConstantTimeCompare([]byte(password), []byte(a.Token)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(username), []byte(a.Token)) == 1 {
+			return true
+		}
+	}
+	return false
 }

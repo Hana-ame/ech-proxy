@@ -96,6 +96,8 @@ type Server struct {
 	AdScript   *rewrite.AdScriptManager
 	Logger     *logger.Manager
 	bgCancel   context.CancelFunc
+	DataDir     string
+	connectOpts ConnectOptions
 	// plainMu 保护 plainServer（双模监听里的明文分支）。
 	plainMu     sync.Mutex
 	plainServer *http.Server
@@ -213,9 +215,41 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if store != nil {
 		store.SetCRLBaseURL(fmt.Sprintf("http://127.0.0.1:%d", port))
 	}
+	// 加载持久化用户配置（<dataDir>/user_config.json）与历史最优通道缓存（<dataDir>/route_cache.json）
+	userCfg, _ := config.LoadUserConfig(dataDir)
+	if userCfg != nil {
+		if len(userCfg.NoMITMDomains) > 0 {
+			SetManualNoMITMDomains(userCfg.NoMITMDomains)
+		}
+		if len(userCfg.DirectDomains) > 0 {
+			SetManualDirectDomains(userCfg.DirectDomains)
+		}
+		if len(userCfg.BypassDomains) > 0 {
+			SetManualBypassDomains(userCfg.BypassDomains)
+		}
+		if len(userCfg.PinnedRoutes) > 0 {
+			cloudflare_ech.SetPinnedRoutes(userCfg.PinnedRoutes)
+		}
+		if GetFallbackProxy() == "" && strings.TrimSpace(userCfg.FallbackProxy) != "" {
+			SetFallbackProxy(userCfg.FallbackProxy)
+		}
+	}
+	if cachedRoutes := config.LoadRouteCacheFile(dataDir); len(cachedRoutes) > 0 {
+		cloudflare_ech.ImportRouteCache(cachedRoutes)
+	}
+
 	var adScript *rewrite.AdScriptManager
 	if !opts.PortalMode {
-		skipAdScript := opts.NoAdScript || opts.SkipAdScript
+		// 广告脚本注入默认与代理核心解耦：默认关闭，仅在用户配置显式开启时启用；
+		// AdScriptManager 仍照常维护 PAC 白名单与 bypass.txt 绕过规则。
+		adEnabled := false
+		if userCfg != nil && userCfg.AdScriptEnabled != nil {
+			adEnabled = *userCfg.AdScriptEnabled
+		}
+		if opts.NoAdScript || opts.SkipAdScript {
+			adEnabled = false
+		}
+		skipAdScript := !adEnabled
 		adScript = rewrite.NewAdScriptManager(rewrite.AdScriptOptions{
 			Enabled:        !skipAdScript,
 			SkipAdScript:   skipAdScript,
@@ -262,6 +296,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		AllMode:   opts.AllMode,
 		IPMode:    opts.IPMode,
 		Port:      port,
+		DataDir:   dataDir,
 	})
 
 	connectEnabled := opts.AllowConnect || (!opts.DisableConnect && (strings.HasPrefix(actualAddr, "127.0.0.1:") || strings.HasPrefix(actualAddr, "localhost:")))
@@ -362,12 +397,16 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		Auth:       auth,
 		Limiter:    limiter,
 		AdScript:   adScript,
-		Logger:     logMgr,
-		bgCancel:   bgCancel,
+		Logger:      logMgr,
+		bgCancel:    bgCancel,
+		DataDir:     dataDir,
+		connectOpts: connectOpts,
 	}
 	srvHolder.Store(srv)
 
-	// 后台静默加载 8443 方案的 upstream.json 与真实证书（绝不阻塞任何其他代码，报错静默忽略）
+	// 仅在显式启用 PortalMode（8443 公网门户兼容）时才加载 upstream.json 与远端证书，
+	// 主流 PAC / 混合代理模式不再在后台做无意义的 8443 远端拉取。
+	if opts.PortalMode {
 	SafeGo("8443-SilentCompatLoader", func() {
 		select {
 		case <-bgCtx.Done():
@@ -394,6 +433,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 			}
 		}
 	})
+	}
 
 	return srv, nil
 }

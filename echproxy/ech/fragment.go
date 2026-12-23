@@ -3,10 +3,13 @@
 package cloudflare_ech
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
 )
 
 // fragmentSplitDelay 控制在 SNI 切分点前后两次发包之间插入的毫秒级间隔，
@@ -266,4 +269,40 @@ func FragmentDo(req *http.Request, ipMode ...string) (*http.Response, error) {
 	return roundTripUTLS(req, mode, "frag", "", func(c net.Conn) net.Conn {
 		return newTLSFragmentConn(c, 32)
 	})
+}
+
+// WrapTLSFragmentConn 将任意 TCP 连接包装为首包 TLS ClientHello SNI 分片连接（无需终结 TLS、无需本地 CA）。
+// 非 TLS 首包（首字节不为 0x16）将原样透传。
+func WrapTLSFragmentConn(c net.Conn, maxFragSize int) net.Conn {
+	return newTLSFragmentConn(c, maxFragSize)
+}
+
+// DialFragmentedTCP 通过纯净 DoH 解析目标真实 IP 并建立 TCP 连接，
+// 随后用 TLS ClientHello 分片包装首包写入：无需 MITM、无需安装 CA 证书即可绕过 SNI DPI。
+// 适用于证书固定（Cert Pinning）客户端、SOCKS5 代理及无证书 Android 环境。
+func DialFragmentedTCP(ctx context.Context, host, port, ipMode string) (net.Conn, error) {
+	if port == "" {
+		port = "443"
+	}
+	normMode := resolveEffectiveIPMode(ipMode)
+	ips, err := ResolveHostIPsByMode(ctx, host, normMode)
+	if err != nil || len(ips) == 0 {
+		// 若直接传入 IP 或 DoH 不可用，回退到 IPMode 拨号
+		if net.ParseIP(host) != nil {
+			conn, derr := netdial.DialContextHappyEyeballs(ctx, []string{host}, port, netdial.DialTimeout)
+			if derr != nil {
+				return nil, derr
+			}
+			return newTLSFragmentConn(conn, 32), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrDNSResolveFailed
+	}
+	conn, err := netdial.DialContextHappyEyeballs(ctx, ips, port, netdial.DialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return newTLSFragmentConn(conn, 32), nil
 }

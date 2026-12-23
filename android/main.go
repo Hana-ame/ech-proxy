@@ -61,7 +61,7 @@ func StartProxy(bootstrapIP *C.char) uint16 {
 	logMu.Lock()
 	logBuffer = nil
 	logMu.Unlock()
-	log.Println("=== Starting full ech-proxy (8443 Portal Scheme) ===")
+	log.Println("=== Starting ech-proxy Android No-CA Transparent Fragment Mode (HTTP + SOCKS5) ===")
 
 	if proxyServer != nil {
 		_ = proxyServer.Close()
@@ -75,19 +75,27 @@ func StartProxy(bootstrapIP *C.char) uint16 {
 	if bootstrap == "" {
 		bootstrap = os.Getenv("LOCALIP")
 	}
-	allowConnect := os.Getenv("ECH_PROXY_ALLOW_CONNECT") == "1"
-
-	// 手机 App 只与 8443 方案有关（PortalMode: true，加载 upstream.json 与真实公网证书）
+	if fb := strings.TrimSpace(os.Getenv("ECH_PROXY_FALLBACK")); fb != "" {
+		echproxy.SetFallbackProxy(fb)
+	}
+	// Android 无法安装系统根证书，不能走 MITM / 伪装 SNI；
+	// 改为默认开启免证书、免 MITM 的透明 TLS ClientHello 分片隧道（同时提供 HTTP CONNECT + SOCKS5 混合端口），
+	// 可直接供 Android VPNService / tun2socks 或支持代理的 App 使用。
 	srv, err := echproxy.NewServer(echproxy.ServerOptions{
 		Addr:            "127.0.0.1:8443",
 		AllowRandomPort: true,
-		PortalMode:      true,
-		ConfigURL:       os.Getenv("ECH_PROXY_CONFIG"),
+		HTTPMode:        true,
+		PortalMode:      false,
+		AllMode:         true,
 		BootstrapIP:     bootstrap,
 		IPMode:          os.Getenv("IP_MODE"),
 		DataDir:         os.Getenv("ECH_PROXY_DATA_DIR"),
-		AllowConnect:    allowConnect,
-		DisableConnect:  !allowConnect,
+		AllowConnect:    true,
+		DisableConnect:  false,
+		ConnectMode:     echproxy.ConnectModeNoMITM,
+		BypassFile:      strings.TrimSpace(os.Getenv("ECH_PROXY_BYPASS_FILE")),
+		PACFile:         strings.TrimSpace(os.Getenv("ECH_PROXY_PAC_FILE")),
+		SkipAdScript:    true,
 		Auth:            echproxy.AuthConfigFromEnv(),
 	})
 	if err != nil {

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Hana-ame/ech-proxy/echproxy/config"
+	cloudflare_ech "github.com/Hana-ame/ech-proxy/echproxy/ech"
 	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
 )
 
@@ -19,7 +21,50 @@ func (s *Server) Serve() error {
 	if s.IsTLS {
 		return s.serveDualModeTLS()
 	}
+	if s.connectOpts.Enabled {
+		return s.servePlainMixedHTTPAndSOCKS5()
+	}
 	return s.HTTPServer.Serve(s.Listener)
+}
+
+// servePlainMixedHTTPAndSOCKS5 在无 TLS 模式（如 Android 无证书免 MITM 模式）下，
+// 通过首字节探测在同一端口同时提供 HTTP/CONNECT 与 SOCKS5 混合代理。
+func (s *Server) servePlainMixedHTTPAndSOCKS5() error {
+	plainChan := &chanListener{addr: s.Listener.Addr(), ch: make(chan net.Conn, 512), done: make(chan struct{})}
+	SafeGo("servePlainMixed-HTTP", func() {
+		_ = s.HTTPServer.Serve(plainChan)
+	})
+	for {
+		rawConn, err := s.Listener.Accept()
+		if err != nil {
+			plainChan.Close()
+			if errors.Is(err, net.ErrClosed) {
+				return http.ErrServerClosed
+			}
+			return err
+		}
+		SafeGo("servePlainMixed-AcceptConn", func() {
+			_ = rawConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			br := bufio.NewReaderSize(rawConn, 4096)
+			first, perr := br.Peek(1)
+			_ = rawConn.SetReadDeadline(time.Time{})
+			if perr != nil {
+				_ = rawConn.Close()
+				return
+			}
+			wrapped := &bufferedConn{Conn: rawConn, r: br}
+			if first[0] == 0x05 {
+				co := s.currentConnectOpts()
+				handleSOCKS5Conn(wrapped, co)
+				return
+			}
+			select {
+			case plainChan.ch <- wrapped:
+			case <-plainChan.done:
+				_ = rawConn.Close()
+			}
+		})
+	}
 }
 
 func (s *Server) serveDualModeTLS() error {
@@ -62,6 +107,11 @@ func (s *Server) serveDualModeTLS() error {
 				return
 			}
 			wrapped := &bufferedConn{Conn: rawConn, r: br}
+			if first[0] == 0x05 && s.connectOpts.Enabled {
+				co := s.currentConnectOpts()
+				handleSOCKS5Conn(wrapped, co)
+				return
+			}
 			target := plainChan
 			if first[0] == 0x16 {
 				target = tlsChan
@@ -133,7 +183,23 @@ func (s *Server) ServeAsync() error {
 	return nil
 }
 
+func (s *Server) currentConnectOpts() ConnectOptions {
+	co := s.connectOpts
+	co.IPMode = cloudflare_ech.GetIPMode()
+	if s.CertStore != nil {
+		co.PortalCert = s.CertStore.PortalCert()
+	}
+	return co
+}
+
+func (s *Server) persistRouteCache() {
+	if s.DataDir != "" {
+		_ = config.SaveRouteCacheFile(s.DataDir, cloudflare_ech.ExportRouteCache())
+	}
+}
+
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.persistRouteCache()
 	if s.bgCancel != nil {
 		s.bgCancel()
 	}
@@ -153,6 +219,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) Close() error {
+	s.persistRouteCache()
 	if s.bgCancel != nil {
 		s.bgCancel()
 	}
@@ -226,6 +293,8 @@ func (s *Server) PrintBanner(localIP string) {
 			pacSuffix = "?mode=all"
 		}
 		fmt.Printf("  PAC URL: http://127.0.0.1:%s/proxy.pac%s\n", listenPort, pacSuffix)
+		fmt.Printf("  Mixed Proxy: HTTP/HTTPS + SOCKS5 on 127.0.0.1:%s (No-MITM Fragment + Cert-Pinning Auto-Heal)\n", listenPort)
+		fmt.Printf("  Control Panel: http://127.0.0.1:%s/\n", listenPort)
 	}
 	fmt.Printf("  Egress IP Mode: %s (flags: -4 / -6 / -dual)\n", netdial.FormatIPMode(s.GetIPMode()))
 	fmt.Printf("  DoH Endpoints: Primary=%s | Secondary=%s\n", DefaultPrimaryDoHURL, DefaultSecondaryDoHURL)

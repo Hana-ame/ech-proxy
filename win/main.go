@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Hana-ame/ech-proxy/echproxy"
+	"github.com/Hana-ame/ech-proxy/echproxy/config"
 )
 
 func main() {
@@ -52,6 +53,21 @@ func main() {
 	}
 	// 上游代理兜底必须在 action 分派之前生效：probe 等非服务类 action 不会进入 run()，
 	// 若放在 run() 内部，probe 拿到的 fallback 恒为空，「经上游代理可通」这条唯一出路会被漏诊。
+	// 加载持久化用户配置（<dataDir>/user_config.json）：命令行未显式指定时自动恢复上次在托盘/Web面板保存的配置
+	if !cmd.LocalProxy {
+		cfgDir := cmd.DataDir
+		if cfgDir == "" {
+			cfgDir, _ = echproxy.DefaultDataDir()
+		}
+		if ucfg, uerr := config.LoadUserConfig(cfgDir); uerr == nil && ucfg != nil {
+			if strings.TrimSpace(cmd.FallbackProxy) == "" && strings.TrimSpace(ucfg.FallbackProxy) != "" {
+				cmd.FallbackProxy = strings.TrimSpace(ucfg.FallbackProxy)
+			}
+			if ucfg.ECHHTTP3 != nil && !cmd.ECHHTTP3 {
+				cmd.ECHHTTP3 = *ucfg.ECHHTTP3
+			}
+		}
+	}
 	if fb := strings.TrimSpace(cmd.FallbackProxy); fb != "" {
 		echproxy.SetFallbackProxy(fb)
 		log.Printf("[fallback] upstream proxy configured explicitly: %s (fallback=%s)", fb, echproxy.GetFallbackProxy())

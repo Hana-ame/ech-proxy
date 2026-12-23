@@ -129,6 +129,7 @@ type routeFlightCall struct {
 var (
 	routeMu       sync.RWMutex
 	routes        = map[string]routeEntry{}
+	pinnedRoutes  = map[string]string{}
 	routeFlightMu sync.Mutex
 	routeFlights  = map[string]*routeFlightCall{}
 )
@@ -136,11 +137,115 @@ var (
 func getCachedRoute(host string) (string, bool) {
 	routeMu.RLock()
 	defer routeMu.RUnlock()
+	if pinned, ok := pinnedRoutes[strings.ToLower(strings.TrimSpace(host))]; ok && pinned != "" {
+		return pinned, true
+	}
 	e, ok := routes[host]
 	if !ok || time.Now().After(e.expiry) {
 		return "", false
 	}
 	return e.mode, true
+}
+
+// GetCachedRoute 返回指定域名的当前生效通道（优先返回手动锁定通道，其次返回探测缓存）。
+func GetCachedRoute(host string) (string, bool) {
+	return getCachedRoute(strings.ToLower(strings.TrimSpace(host)))
+}
+
+// ClearCachedRoute 清除单个域名的探测路由缓存。
+func ClearCachedRoute(host string) {
+	clearCachedRoute(strings.ToLower(strings.TrimSpace(host)))
+}
+
+// ClearAllCachedRoutes 清空全部探测路由缓存（例如切换网络或修改 IP 协议族时调用）。
+func ClearAllCachedRoutes() {
+	routeMu.Lock()
+	routes = map[string]routeEntry{}
+	routeMu.Unlock()
+}
+
+// SetPinnedRoute 为指定域名锁定固定通道（如 "ech-self"、"fragment"、"direct"）；mode 为空时解除锁定。
+func SetPinnedRoute(host, mode string) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if h == "" {
+		return
+	}
+	routeMu.Lock()
+	if m == "" {
+		delete(pinnedRoutes, h)
+	} else {
+		pinnedRoutes[h] = m
+	}
+	routeMu.Unlock()
+}
+
+// SetPinnedRoutes 批量替换手动锁定通道表。
+func SetPinnedRoutes(entries map[string]string) {
+	next := make(map[string]string, len(entries))
+	for k, v := range entries {
+		h := strings.ToLower(strings.TrimSpace(k))
+		m := strings.ToLower(strings.TrimSpace(v))
+		if h != "" && m != "" {
+			next[h] = m
+		}
+	}
+	routeMu.Lock()
+	pinnedRoutes = next
+	routeMu.Unlock()
+}
+
+// ListPinnedRoutes 返回当前手动锁定通道的副本。
+func ListPinnedRoutes() map[string]string {
+	routeMu.RLock()
+	defer routeMu.RUnlock()
+	out := make(map[string]string, len(pinnedRoutes))
+	for k, v := range pinnedRoutes {
+		out[k] = v
+	}
+	return out
+}
+
+// ExportRouteCache 导出未过期的探测路由缓存（用于退出时持久化到磁盘）。
+func ExportRouteCache() map[string]string {
+	routeMu.RLock()
+	defer routeMu.RUnlock()
+	now := time.Now()
+	out := make(map[string]string, len(routes))
+	for k, v := range routes {
+		if now.Before(v.expiry) && v.mode != "" {
+			out[k] = v.mode
+		}
+	}
+	return out
+}
+
+// ImportRouteCache 启动时加载历史探测路由缓存，减少冷启动重复竞速。
+func ImportRouteCache(entries map[string]string) {
+	if len(entries) == 0 {
+		return
+	}
+	exp := time.Now().Add(routeCacheTTL)
+	routeMu.Lock()
+	for k, v := range entries {
+		h := strings.ToLower(strings.TrimSpace(k))
+		m := strings.ToLower(strings.TrimSpace(v))
+		if h == "" || m == "" {
+			continue
+		}
+		if len(routes) >= maxRouteEntries {
+			break
+		}
+		routes[h] = routeEntry{mode: m, expiry: exp}
+	}
+	routeMu.Unlock()
+}
+
+// RouteCacheCount 返回当前活跃路由缓存条目数。
+func RouteCacheCount() int {
+	routeMu.RLock()
+	defer routeMu.RUnlock()
+	return len(routes)
 }
 
 func setCachedRoute(host, mode string) {

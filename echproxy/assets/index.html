@@ -1,87 +1,259 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ECH Proxy Portal</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ech-proxy 本地控制与诊断面板</title>
 <style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f1117; color: #e6e6e6; }
-.container { max-width: 860px; margin: 0 auto; padding: 24px 16px; }
-header { margin-bottom: 18px; }
-header h1 { font-size: 22px; color: #5ce1e6; letter-spacing: 0.5px; }
-header .sub { font-size: 12px; color: #888; margin-top: 4px; }
-.toolbar {
-  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
-  background: #171a21; border: 1px solid #232733; border-radius: 10px;
-  padding: 12px 14px; margin-bottom: 16px;
-}
-.toolbar .btn {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 12px; font-weight: 600; color: #e6e6e6; text-decoration: none;
-  background: #232834; border: 1px solid #333a47; border-radius: 7px;
-  padding: 6px 12px; cursor: pointer; transition: all 0.15s;
-}
-.toolbar .btn:hover { border-color: #5ce1e6; color: #5ce1e6; }
-.toolbar .search {
-  flex: 1; min-width: 180px; background: #0f1117; border: 1px solid #2c313f;
-  border-radius: 7px; padding: 6px 10px; color: #e6e6e6; font-size: 12px;
-}
-.toolbar .search:focus { outline: none; border-color: #5ce1e6; }
-.list { display: flex; flex-direction: column; gap: 12px; }
-.card {
-  background: #171a21; border: 1px solid #232733; border-radius: 10px;
-  overflow: hidden; transition: border-color 0.15s, box-shadow 0.15s;
-}
-.card:hover { border-color: #5ce1e6; box-shadow: 0 4px 16px rgba(92, 225, 230, 0.08); }
-.card .item {
-  display: flex; text-decoration: none; color: inherit; align-items: center; gap: 14px;
-  padding: 14px 16px; transition: background 0.15s;
-}
-.card .item:hover { background: rgba(255, 255, 255, 0.02); }
-.item .badge {
-  width: 42px; height: 42px; border-radius: 10px; flex-shrink: 0;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 18px; font-weight: 700; color: #fff;
-}
-.item .info { flex: 1; min-width: 0; }
-.item .info .entry { font-size: 15px; font-weight: 600; color: #5ce1e6; word-break: break-all; }
-.item .info .desc { font-size: 13px; color: #aab; margin-top: 2px; }
-.item .info .target { font-size: 11px; color: #667; margin-top: 4px; word-break: break-all; }
-.item .mode {
-  flex-shrink: 0; font-size: 11px; padding: 3px 8px; border-radius: 20px;
-  background: #2a2f3a; color: #8fa3bf; border: 1px solid #333a47;
-}
-.footer { margin-top: 24px; text-align: center; font-size: 11px; color: #556; }
+  :root {
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 22px; font-weight: 700; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #1e293b; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { border-color: rgba(34,197,94,.4); color: #86efac; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .panel h2 { margin: 0 0 12px; font-size: 16px; color: #f8fafc; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  input[type=text], select, textarea {
+    width: 100%; background: #0f172a; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: ui-monospace, SFMono-Regular, monospace;
+  }
+  textarea { min-height: 82px; resize: vertical; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .check { display: flex; align-items: center; gap: 8px; margin: 8px 0; cursor: pointer; font-size: 13px; color: var(--text); }
+  button, .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--accent); color: #0f172a; border: none; border-radius: 8px;
+    padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none;
+  }
+  button.sec, .btn.sec { background: #334155; color: var(--text); }
+  button.danger { background: rgba(239,68,68,.18); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }
+  pre {
+    background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; overflow-x: auto; font-size: 12px; color: #cbd5e1; margin: 10px 0 0;
+  }
+  .list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .tag {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+    background: #0f172a; border: 1px solid var(--border); padding: 4px 8px; border-radius: 6px;
+  }
+  .tag button { padding: 1px 6px; font-size: 11px; }
+  .toast { font-size: 13px; color: #86efac; margin-left: 8px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .upstreams-box { display: none; }
 </style>
 </head>
 <body>
-<div class="container">
+<div class="wrap">
   <header>
-    <h1>ECH Proxy</h1>
-    <div class="sub">支持 PAC / HTTP CONNECT 零配置正向代理、门户导航与 443 本地透明反代</div>
+    <div>
+      <h1>ech-proxy 控制与诊断面板</h1>
+      <div class="muted">HTTP/HTTPS + SOCKS5 混合代理 · 免 MITM 分片透传 · 证书固定自动自愈</div>
+    </div>
+    <div class="badges" id="statusBadges">
+      <span class="pill">加载状态中...</span>
+    </div>
   </header>
-  <div class="toolbar">
-    <a class="btn" href="/ca.pem">下载 CA 根证书 (/ca.pem)</a>
-    <a class="btn" href="/proxy.pac" target="_blank">PAC 自动配置 (/proxy.pac)</a>
-    <a class="btn" href="/hosts.txt" target="_blank">查看 Hosts 规则 (/hosts.txt)</a>
-    <a class="btn" href="/statusz" target="_blank">运行状态 (/statusz)</a>
-    <input class="search" id="q" type="search" placeholder="搜索站点名称或域名..." oninput="filterCards(this.value)">
+
+  <div class="panel">
+    <h2>1. 域名路由实时诊断</h2>
+    <div class="row">
+      <input id="diagHost" type="text" placeholder="输入域名，例如 github.com / www.pixiv.net / api.openai.com" style="flex:1;min-width:220px">
+      <button onclick="runDiagnose()">诊断路由</button>
+      <button class="sec" onclick="clearCache(false)">清除该域名缓存</button>
+      <button class="danger" onclick="clearCache(true)">清空全部缓存</button>
+    </div>
+    <pre id="diagOut">输入域名并点击“诊断路由”，可查看统一决策链（Direct / Fallback / No-MITM Fragment / MITM）命中结果、DoH 解析 IP 及当前通道缓存。</pre>
   </div>
-  <div class="list" id="list">
-    {{UPSTREAMS}}
+
+  <div class="panel">
+    <h2>2. 核心设置（保存后自动持久化，重启生效）</h2>
+    <div class="grid">
+      <div>
+        <label>出口协议族 (IP Mode)</label>
+        <select id="ipMode">
+          <option value="4">仅 IPv4 (-4)</option>
+          <option value="6">仅 IPv6 (-6)</option>
+          <option value="dual">IPv4 + IPv6 双栈 (-dual)</option>
+        </select>
+
+        <label>上游兜底代理 (-fallback，支持 http:// 与 socks5://)</label>
+        <input id="fallbackProxy" type="text" placeholder="例如 127.0.0.1:7897 或 socks5://127.0.0.1:10808">
+
+        <label class="check"><input id="allMode" type="checkbox"> 全代理模式 (-all，关闭则按 pac.txt 白名单分流)</label>
+        <label class="check"><input id="echH3" type="checkbox"> 启用 ECH HTTP/3 (QUIC) 备选回退</label>
+        <label class="check"><input id="adScriptEnabled" type="checkbox"> 启用广告脚本注入（默认关闭，与代理核心解耦）</label>
+      </div>
+      <div>
+        <label>直连域名（每行一个，最高优先级 Direct）</label>
+        <textarea id="directDomains" placeholder="example.cn&#10;bank.example.com"></textarea>
+
+        <label>上游 Fallback 绕过域名（每行一个，直交 -fallback）</label>
+        <textarea id="bypassDomains" placeholder="openai.com&#10;google.com"></textarea>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div>
+        <label>强制免 MITM 分片域名（每行一个，适用于证书固定 App / CLI）</label>
+        <textarea id="noMitmDomains" placeholder="api.github.com&#10;discord.com"></textarea>
+      </div>
+      <div>
+        <label>按域名锁定通道（每行格式：域名=通道，如 example.com=ech-self / fragment / direct）</label>
+        <textarea id="pinnedRoutes" placeholder="example.com=ech-self&#10;nyaa.si=fragment"></textarea>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <button onclick="saveConfig()">保存配置并立即生效</button>
+      <a class="btn sec" href="/ca.crt">下载本地 CA 证书</a>
+      <a class="btn sec" href="/proxy.pac" target="_blank">查看 PAC 脚本</a>
+      <a class="btn sec" href="/statusz" target="_blank">/statusz</a>
+      <span id="saveMsg" class="toast"></span>
+    </div>
   </div>
-  <div class="footer">ECH Proxy · powered by l.moonchan.xyz</div>
+
+  <div class="panel">
+    <h2>3. 证书固定 (Cert Pinning) 自动自愈列表</h2>
+    <div class="muted">当客户端拒绝本地 CA 时，ech-proxy 会自动将该域名临时切换为「免 MITM 透传分片隧道」（30 分钟）。</div>
+    <div id="autoHealList" class="list"><span class="muted">暂无自愈记录</span></div>
+  </div>
+
+  <div class="upstreams-box">{{UPSTREAMS}}</div>
 </div>
+
 <script>
-function filterCards(val) {
-  var q = (val || '').toLowerCase().trim();
-  var cards = document.querySelectorAll('#list .card');
-  for (var i = 0; i < cards.length; i++) {
-    var text = (cards[i].getAttribute('data-entry') || cards[i].innerText || '').toLowerCase();
-    cards[i].style.display = (!q || text.indexOf(q) !== -1) ? '' : 'none';
+const linesToList = s => s.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+const listToLines = a => (a || []).join("\n");
+
+function parsePinned(s) {
+  const out = {};
+  for (const line of linesToList(s)) {
+    const idx = line.indexOf("=");
+    if (idx > 0) {
+      const k = line.slice(0, idx).trim();
+      const v = line.slice(idx + 1).trim();
+      if (k && v) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function formatPinned(obj) {
+  if (!obj) return "";
+  return Object.entries(obj).map(([k, v]) => `${k}=${v}`).join("\n");
+}
+
+async function loadAll() {
+  try {
+    const [cfgRes, stRes] = await Promise.all([fetch("/api/config"), fetch("/statusz")]);
+    if (cfgRes.ok) {
+      const cfg = await cfgRes.json();
+      document.getElementById("ipMode").value = cfg.ip_mode || "4";
+      document.getElementById("fallbackProxy").value = cfg.fallback_proxy || "";
+      document.getElementById("allMode").checked = !!cfg.all_mode;
+      document.getElementById("echH3").checked = !!cfg.ech_http3;
+      document.getElementById("adScriptEnabled").checked = !!cfg.ad_script_enabled;
+      document.getElementById("directDomains").value = listToLines(cfg.direct_domains);
+      document.getElementById("bypassDomains").value = listToLines(cfg.bypass_domains);
+      document.getElementById("noMitmDomains").value = listToLines(cfg.no_mitm_domains);
+      document.getElementById("pinnedRoutes").value = formatPinned(cfg.pinned_routes);
+      renderAutoHeal(cfg.auto_no_mitm || []);
+    }
+    if (stRes.ok) {
+      const st = await stRes.json();
+      const b = document.getElementById("statusBadges");
+      b.innerHTML = [
+        `<span class="pill ok">HTTP + SOCKS5 就绪</span>`,
+        `<span class="pill">出口: ${st.ip_mode || "4"}</span>`,
+        `<span class="pill">路由缓存: ${st.route_cache_count || 0}</span>`,
+        `<span class="pill">免MITM自愈: ${st.no_mitm_auto_healed || 0}</span>`,
+        `<span class="pill">Fallback命中: ${st.fallback_hits || 0}</span>`
+      ].join("");
+    }
+  } catch (e) {
+    document.getElementById("statusBadges").innerHTML = `<span class="pill">加载失败: ${e}</span>`;
   }
 }
+
+function renderAutoHeal(items) {
+  const el = document.getElementById("autoHealList");
+  if (!items.length) {
+    el.innerHTML = `<span class="muted">暂无自愈记录</span>`;
+    return;
+  }
+  el.innerHTML = items.map(it =>
+    `<span class="tag"><span>${it.host}</span><button class="sec" onclick="clearOne('${it.host}')">重置</button></span>`
+  ).join("");
+}
+
+async function saveConfig() {
+  const msg = document.getElementById("saveMsg");
+  msg.textContent = "保存中...";
+  const payload = {
+    ip_mode: document.getElementById("ipMode").value,
+    fallback_proxy: document.getElementById("fallbackProxy").value.trim(),
+    all_mode: document.getElementById("allMode").checked,
+    ech_http3: document.getElementById("echH3").checked,
+    ad_script_enabled: document.getElementById("adScriptEnabled").checked,
+    direct_domains: linesToList(document.getElementById("directDomains").value),
+    bypass_domains: linesToList(document.getElementById("bypassDomains").value),
+    no_mitm_domains: linesToList(document.getElementById("noMitmDomains").value),
+    pinned_routes: parsePinned(document.getElementById("pinnedRoutes").value)
+  };
+  try {
+    const res = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    msg.textContent = res.ok ? (data.save_error ? "已生效，落盘警告: " + data.save_error : "已保存并实时生效") : ("失败: " + (data.error || res.status));
+    loadAll();
+  } catch (e) {
+    msg.textContent = "请求失败: " + e;
+  }
+}
+
+async function runDiagnose() {
+  const host = document.getElementById("diagHost").value.trim();
+  const out = document.getElementById("diagOut");
+  if (!host) { out.textContent = "请先输入域名"; return; }
+  out.textContent = "正在诊断 " + host + " ...";
+  try {
+    const res = await fetch("/api/diagnose?host=" + encodeURIComponent(host));
+    const data = await res.json();
+    out.textContent = JSON.stringify(data, null, 2);
+  } catch (e) {
+    out.textContent = "诊断失败: " + e;
+  }
+}
+
+async function clearOne(host) {
+  await fetch("/api/cache/clear?host=" + encodeURIComponent(host), { method: "POST" });
+  loadAll();
+}
+
+async function clearCache(all) {
+  const host = document.getElementById("diagHost").value.trim();
+  const q = all ? "all=1" : ("host=" + encodeURIComponent(host));
+  await fetch("/api/cache/clear?" + q, { method: "POST" });
+  document.getElementById("diagOut").textContent = all ? "已清空全部路由与自愈缓存" : ("已清除 " + (host || "全部") + " 缓存");
+  loadAll();
+}
+
+loadAll();
 </script>
 </body>
 </html>

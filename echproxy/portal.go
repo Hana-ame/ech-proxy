@@ -1,6 +1,7 @@
 package echproxy
 
 import (
+	"context"
 	_ "embed"
 	"html"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Hana-ame/ech-proxy/echproxy/certstore"
 	"github.com/Hana-ame/ech-proxy/echproxy/config"
@@ -37,6 +39,7 @@ type EngineOptions struct {
 	AllMode   bool
 	IPMode    string
 	Port      uint16
+	DataDir   string
 }
 
 func NewEngine(cfg *config.Config) *gin.Engine {
@@ -217,9 +220,14 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 			"bypass_kind":       bypassKind,
 			"bypass_path":       bypassPath,
 			"fallback_hits":     FallbackHitCount(),
-			"adult_sites_count": adultSitesCount,
-			"blocklist_count":   blocklistCount,
-			"log_file":          logFile,
+			"adult_sites_count":       adultSitesCount,
+			"blocklist_count":         blocklistCount,
+			"log_file":                logFile,
+			"socks5_enabled":          true,
+			"no_mitm_auto_healed":     len(ListAutoNoMITM()),
+			"route_cache_count":       cloudflare_ech.RouteCacheCount(),
+			"pinned_routes_count":     len(cloudflare_ech.ListPinnedRoutes()),
+			"fallback_proxy":          GetFallbackProxy(),
 		})
 	})
 
@@ -280,6 +288,144 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 		c.Header("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 		c.String(http.StatusOK, pac)
+	})
+
+
+	// 本地控制面板 API（全部受 adminRequestAllowed 保护：仅本机回环或已认证远程客户端可访问）
+	r.GET("/api/config", func(c *gin.Context) {
+		if !adminRequestAllowed(c, opts.Auth) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		allMode := opts.AllMode
+		adEnabled := false
+		if opts.AdScript != nil {
+			allMode = opts.AdScript.AllMode()
+			adEnabled = opts.AdScript.Enabled()
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"all_mode":          allMode,
+			"ip_mode":           cloudflare_ech.GetIPMode(),
+			"fallback_proxy":    GetFallbackProxy(),
+			"ech_http3":         cloudflare_ech.GetECHHTTP3(),
+			"ad_script_enabled": adEnabled,
+			"no_mitm_domains":   GetManualNoMITMDomains(),
+			"direct_domains":    GetManualDirectDomains(),
+			"bypass_domains":    GetManualBypassDomains(),
+			"pinned_routes":     cloudflare_ech.ListPinnedRoutes(),
+			"auto_no_mitm":      ListAutoNoMITM(),
+			"socks5_enabled":    true,
+			"port":              opts.Port,
+		})
+	})
+
+	r.POST("/api/config", func(c *gin.Context) {
+		if !adminRequestAllowed(c, opts.Auth) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		var req config.UserConfig
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json: " + err.Error()})
+			return
+		}
+		if req.AllMode != nil && opts.AdScript != nil {
+			opts.AdScript.SetAllMode(*req.AllMode)
+		}
+		if strings.TrimSpace(req.IPMode) != "" {
+			if norm, err := netdial.ValidateIPMode(req.IPMode); err == nil {
+				if norm != cloudflare_ech.GetIPMode() {
+					cloudflare_ech.SetIPMode(norm)
+					cloudflare_ech.ClearAllCachedRoutes()
+				}
+			}
+		}
+		SetFallbackProxy(req.FallbackProxy)
+		if req.ECHHTTP3 != nil {
+			cloudflare_ech.SetECHHTTP3(*req.ECHHTTP3)
+		}
+		if req.AdScriptEnabled != nil && opts.AdScript != nil {
+			opts.AdScript.SetEnabled(*req.AdScriptEnabled)
+		}
+		SetManualNoMITMDomains(req.NoMITMDomains)
+		SetManualDirectDomains(req.DirectDomains)
+		SetManualBypassDomains(req.BypassDomains)
+		cloudflare_ech.SetPinnedRoutes(req.PinnedRoutes)
+
+		// 实时落盘持久化到 <dataDir>/user_config.json
+		allModeVal := opts.AllMode
+		adEnabledVal := false
+		if opts.AdScript != nil {
+			allModeVal = opts.AdScript.AllMode()
+			adEnabledVal = opts.AdScript.Enabled()
+		}
+		h3Val := cloudflare_ech.GetECHHTTP3()
+		toSave := &config.UserConfig{
+			AllMode:         &allModeVal,
+			IPMode:          cloudflare_ech.GetIPMode(),
+			FallbackProxy:   GetFallbackProxy(),
+			ECHHTTP3:        &h3Val,
+			AdScriptEnabled: &adEnabledVal,
+			NoMITMDomains:   GetManualNoMITMDomains(),
+			DirectDomains:   GetManualDirectDomains(),
+			BypassDomains:   GetManualBypassDomains(),
+			PinnedRoutes:    cloudflare_ech.ListPinnedRoutes(),
+		}
+		saveErr := ""
+		if opts.DataDir != "" {
+			if err := config.SaveUserConfig(opts.DataDir, toSave); err != nil {
+				saveErr = err.Error()
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "save_error": saveErr, "config": toSave})
+	})
+
+	r.GET("/api/diagnose", func(c *gin.Context) {
+		if !adminRequestAllowed(c, opts.Auth) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		host := normalizeRouteHost(c.Query("host"))
+		if host == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "missing host parameter"})
+			return
+		}
+		allMode := opts.AllMode
+		if opts.AdScript != nil {
+			allMode = opts.AdScript.AllMode()
+		}
+		dec := DecideRoute(host, opts.AdScript, allMode, opts.CertStore == nil)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		ips, dohErr := cloudflare_ech.ResolveHostIPsByMode(ctx, host, cloudflare_ech.GetIPMode())
+		cancel()
+		dohErrStr := ""
+		if dohErr != nil {
+			dohErrStr = dohErr.Error()
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"decision":       dec,
+			"doh_ips":        ips,
+			"doh_error":      dohErrStr,
+			"ip_mode":        cloudflare_ech.GetIPMode(),
+			"fallback_proxy": GetFallbackProxy(),
+		})
+	})
+
+	r.POST("/api/cache/clear", func(c *gin.Context) {
+		if !adminRequestAllowed(c, opts.Auth) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		host := normalizeRouteHost(c.Query("host"))
+		if host == "" || c.Query("all") == "1" {
+			cloudflare_ech.ClearAllCachedRoutes()
+			ClearAllAutoNoMITM()
+			c.JSON(http.StatusOK, gin.H{"ok": true, "cleared": "all"})
+			return
+		}
+		cloudflare_ech.ClearCachedRoute(host)
+		ClearAutoNoMITM(host)
+		c.JSON(http.StatusOK, gin.H{"ok": true, "cleared": host})
 	})
 
 	r.GET("/hosts.txt", func(c *gin.Context) {

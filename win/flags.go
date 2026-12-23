@@ -267,7 +267,7 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	autostartOff := fs.Bool("no-autostart", false, "禁用开机自启动（删除 Run 项）")
 	autostartStatus := fs.Bool("autostart-status", false, "打印开机自启动状态")
 	allowConnect := fs.Bool("allow-connect", true, "允许 CONNECT")
-	connectMode := fs.String("connect-mode", echproxy.ConnectModeAuto, "CONNECT 模式")
+	connectMode := fs.String("connect-mode", echproxy.ConnectModeAuto, "CONNECT 模式 (auto|mitm|nomitm|tunnel)")
 	probeHost := fs.String("host", getenv("ECH_PROXY_PROBE_HOST"), "probe: 目标域名")
 	// 注意：不能用全局 -mode。全局 -mode 只接受运行方案（smart/local/portal/http），
 	// 传 transport 名会被 parseCLIArgs 判为 unknown -mode 而直接报错退出。

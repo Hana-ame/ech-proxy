@@ -23,6 +23,11 @@ name: CI
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+# Least privilege: this workflow only reads the repo and uploads artifacts.
+# Fork PRs do not receive repository secrets; the keyed Android job only runs
+# on maintainer-triggered workflow_dispatch.
+permissions:
+  contents: read
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -140,8 +145,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.go == 'true' }}
   win-build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
     - uses: actions/checkout@v4
     - name: Setup Go
@@ -380,8 +383,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.libech == 'true' }}
   android-build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
     - uses: actions/checkout@v4
     - name: Setup Java

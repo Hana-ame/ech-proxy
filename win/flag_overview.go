@@ -15,7 +15,7 @@ func FlagOverviewText() string {
 
   远程配置 Flag:
     -whitelist-url      自定义 pac.txt 代理白名单地址（默认 https://4545810.xyz/pac.txt）
-                        本地 pac.txt 存在则默认优先使用：离线可用，改文件约 30s 内热加载，无需重启
+                        仅从该地址拉取白名单，约 30s 内热加载，无需重启
     -bypass-url         自定义 bypass.txt 绕过名单地址（默认 https://4545810.xyz/bypass.txt）
                         命中 bypass.txt 的域名跳过 ech-proxy，直接走上游全局代理（-fallback）
 

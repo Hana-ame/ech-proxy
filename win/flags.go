@@ -98,6 +98,8 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 			action, restArgs = "diag", restArgs[1:]
 		case "pac":
 			action, restArgs = "pac", restArgs[1:]
+		case "check", "validate", "portal", "8443", "hosts":
+			return CLICommand{}, fmt.Errorf("子命令 %q 已随旧版 8443/upstream.json 方案移除", restArgs[0])
 		case "version":
 			action, restArgs = "version", restArgs[1:]
 		case "ca", "cert":

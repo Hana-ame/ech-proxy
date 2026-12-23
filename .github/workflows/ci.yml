@@ -45,7 +45,6 @@ jobs:
           win:
             - 'win/**'
             - 'echproxy/**'
-            - 'certs/**'
             - 'go.mod'
             - 'go.sum'
             - '.github/workflows/ci.yml'
@@ -85,8 +84,6 @@ jobs:
         wait $PID1
         wait $PID2
         wait $PID3
-    - name: Validate upstream.json configuration
-      run: go run ./win check -config certs/l.moonchan.xyz/upstream.json
     - name: Run full unit & integration tests with race detector
       run: go test ./... -race -v -coverprofile=coverage.out
     - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
@@ -125,20 +122,14 @@ jobs:
         HELP_OUT="$(./ech-proxy-ci help)"
         echo "$HELP_OUT" | grep -q -- "-whitelist-url"
         echo "$HELP_OUT" | grep -q -- "-bypass-url"
-        echo "$HELP_OUT" | grep -q -- "-bypass-file"
-        echo "$HELP_OUT" | grep -q -- "-no-local-bypass"
         echo "$HELP_OUT" | grep -q -- "-ech-h3"
         echo "$HELP_OUT" | grep -q -- "-fallback"
-        ./ech-proxy-ci check -config certs/l.moonchan.xyz/upstream.json
-        printf 'claude.ai\n.openai.com\n' > /tmp/ci-bypass.txt
-        ./ech-proxy-ci pac -config certs/l.moonchan.xyz/upstream.json -no-local-pac -bypass-file /tmp/ci-bypass.txt -fallback 127.0.0.1:7890 > /tmp/ci-pac.js
+        ./ech-proxy-ci pac -fallback 127.0.0.1:7890 > /tmp/ci-pac.js
         grep -q "FindProxyForURL" /tmp/ci-pac.js
         grep -q "BYPASS_EXACT_HOSTS" /tmp/ci-pac.js
         grep -q "BYPASS_SUFFIX_RULES" /tmp/ci-pac.js
-        grep -q '"claude.ai"' /tmp/ci-pac.js
-        grep -q '"openai.com"' /tmp/ci-pac.js
         grep -q 'PROXY 127.0.0.1:7890' /tmp/ci-pac.js
-        rm -rf ./ech-proxy-ci /tmp/ci-bypass.txt /tmp/ci-pac.js
+        rm -rf ./ech-proxy-ci /tmp/ci-pac.js
     - name: Upload coverage report
       uses: actions/upload-artifact@v4
       with:

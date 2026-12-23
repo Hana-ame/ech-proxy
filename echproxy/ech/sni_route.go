@@ -129,6 +129,7 @@ type routeFlightCall struct {
 var (
 	routeMu       sync.RWMutex
 	routes        = map[string]routeEntry{}
+	pinnedRoutes  = map[string]string{}
 	routeFlightMu sync.Mutex
 	routeFlights  = map[string]*routeFlightCall{}
 )
@@ -136,11 +137,115 @@ var (
 func getCachedRoute(host string) (string, bool) {
 	routeMu.RLock()
 	defer routeMu.RUnlock()
+	if pinned, ok := pinnedRoutes[strings.ToLower(strings.TrimSpace(host))]; ok && pinned != "" {
+		return pinned, true
+	}
 	e, ok := routes[host]
 	if !ok || time.Now().After(e.expiry) {
 		return "", false
 	}
 	return e.mode, true
+}
+
+// GetCachedRoute 返回指定域名的当前生效通道（优先返回手动锁定通道，其次返回探测缓存）。
+func GetCachedRoute(host string) (string, bool) {
+	return getCachedRoute(strings.ToLower(strings.TrimSpace(host)))
+}
+
+// ClearCachedRoute 清除单个域名的探测路由缓存。
+func ClearCachedRoute(host string) {
+	clearCachedRoute(strings.ToLower(strings.TrimSpace(host)))
+}
+
+// ClearAllCachedRoutes 清空全部探测路由缓存（例如切换网络或修改 IP 协议族时调用）。
+func ClearAllCachedRoutes() {
+	routeMu.Lock()
+	routes = map[string]routeEntry{}
+	routeMu.Unlock()
+}
+
+// SetPinnedRoute 为指定域名锁定固定通道（如 "ech-self"、"fragment"、"direct"）；mode 为空时解除锁定。
+func SetPinnedRoute(host, mode string) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if h == "" {
+		return
+	}
+	routeMu.Lock()
+	if m == "" {
+		delete(pinnedRoutes, h)
+	} else {
+		pinnedRoutes[h] = m
+	}
+	routeMu.Unlock()
+}
+
+// SetPinnedRoutes 批量替换手动锁定通道表。
+func SetPinnedRoutes(entries map[string]string) {
+	next := make(map[string]string, len(entries))
+	for k, v := range entries {
+		h := strings.ToLower(strings.TrimSpace(k))
+		m := strings.ToLower(strings.TrimSpace(v))
+		if h != "" && m != "" {
+			next[h] = m
+		}
+	}
+	routeMu.Lock()
+	pinnedRoutes = next
+	routeMu.Unlock()
+}
+
+// ListPinnedRoutes 返回当前手动锁定通道的副本。
+func ListPinnedRoutes() map[string]string {
+	routeMu.RLock()
+	defer routeMu.RUnlock()
+	out := make(map[string]string, len(pinnedRoutes))
+	for k, v := range pinnedRoutes {
+		out[k] = v
+	}
+	return out
+}
+
+// ExportRouteCache 导出未过期的探测路由缓存（用于退出时持久化到磁盘）。
+func ExportRouteCache() map[string]string {
+	routeMu.RLock()
+	defer routeMu.RUnlock()
+	now := time.Now()
+	out := make(map[string]string, len(routes))
+	for k, v := range routes {
+		if now.Before(v.expiry) && v.mode != "" {
+			out[k] = v.mode
+		}
+	}
+	return out
+}
+
+// ImportRouteCache 启动时加载历史探测路由缓存，减少冷启动重复竞速。
+func ImportRouteCache(entries map[string]string) {
+	if len(entries) == 0 {
+		return
+	}
+	exp := time.Now().Add(routeCacheTTL)
+	routeMu.Lock()
+	for k, v := range entries {
+		h := strings.ToLower(strings.TrimSpace(k))
+		m := strings.ToLower(strings.TrimSpace(v))
+		if h == "" || m == "" {
+			continue
+		}
+		if len(routes) >= maxRouteEntries {
+			break
+		}
+		routes[h] = routeEntry{mode: m, expiry: exp}
+	}
+	routeMu.Unlock()
+}
+
+// RouteCacheCount 返回当前活跃路由缓存条目数。
+func RouteCacheCount() int {
+	routeMu.RLock()
+	defer routeMu.RUnlock()
+	return len(routes)
 }
 
 func setCachedRoute(host, mode string) {
@@ -444,17 +549,17 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 }
 
 // AllTransportModes 是智能路由必须穷尽的全部本地传输通道：
-// direct / fragment，以及 4 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
-var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "sni-none", "sni-front"}
+// direct / fragment，以及 5 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ quic（HTTP/3 ECH）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
+var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "quic", "sni-none", "sni-front"}
 
 // probeModeStages 是 auto 探测的分阶段竞速顺序：同一阶段内全部并行竞速，阶段之间按
 // probeStageStagger 阶梯启动。SNI 两通道最先发（不带 0xfe0d），随后 direct / fragment
-// 一起竞速，带 ECH（0xfe0d）的 ech-cf / ech-self 单独放到最后阶段，避免其触发的 RST
-// 连坐把前面本可成功的通道一起打成全挂（详见 probeAllModes 注释）。
+// 一起竞速，带 ECH（0xfe0d）的 ech-cf / ech-self 与 quic 单独放到最后阶段并行竞速，
+// 避免其触发的 RST 连坐把前面本可成功的通道一起打成全挂（详见 probeAllModes 注释）。
 var probeModeStages = [][]string{
 	{"sni-front", "sni-none"},
 	{"direct", "fragment"},
-	{"ech-cf", "ech-self"},
+	{"ech-cf", "ech-self", "quic"},
 }
 
 // ErrDNSResolveFailed 表示通道在 DoH/DNS 解析阶段即已失败，根本未进入 TCP/TLS 拨号。
@@ -536,6 +641,7 @@ var (
 	fragmentDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return FragmentDo(req, ipMode) }
 	echSelfDoFn  = func(req *http.Request, ipMode string) (*http.Response, error) { return ECHSelfDo(req, ipMode) }
 	echDoFn      = func(req *http.Request, ipMode string) (*http.Response, error) { return Do(req, ipMode) }
+	quicDoFn     = func(req *http.Request, ipMode string) (*http.Response, error) { return QUICDo(req, ipMode) }
 	sniNoneDoFn  = func(req *http.Request, ipMode string) (*http.Response, error) { return SNINoneDo(req, ipMode) }
 	sniFrontDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return SNIFrontDo(req, ipMode) }
 )
@@ -566,7 +672,7 @@ func buildAllModesError(host string, modeErrs map[string]error) *AllModesFailedE
 //
 //	阶段1: sni-front + sni-none（并行竞速，最先启动）
 //	阶段2: direct + fragment（并行竞速）
-//	阶段3: ech-cf + ech-self（带 ECH 的通道，并行竞速且单独放到最后）
+//	阶段3: ech-cf + ech-self + quic（带 ECH 的 TCP/QUIC 通道，并行竞速且单独放到最后）
 //
 // 为什么带 ECH 的通道必须单独放最后：实测当前网络对任何携带 TLS ECH 扩展（0xfe0d）
 // 的 ClientHello 会立即回 RST，并在同一目标 IP:port 上存在短暂连坐窗口。若 ech-* 与

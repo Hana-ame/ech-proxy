@@ -99,7 +99,6 @@ type ConnectOptions struct {
 	Auth                *AuthConfig
 	Limiter             *TunnelLimiter
 	CertStore           *certstore.Store
-	PortalCert          *tls.Certificate
 	Config              *config.Config
 	AdScript            *rewrite.AdScriptManager
 	HTTPHandler         http.Handler
@@ -162,7 +161,11 @@ func handleHTTPConnect(w http.ResponseWriter, r *http.Request, opts ConnectOptio
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	forceNoMITM := mode == ConnectModeNoMITM || opts.CertStore == nil
+	dec := DecideRoute(host, opts.AdScript, true, forceNoMITM)
+
 	useMITM := (mode == "" || mode == ConnectModeAuto || mode == ConnectModeMITM) &&
+		dec.Action == RouteMITMProxy &&
 		isMITMCapablePort(port) && opts.CertStore != nil && opts.HTTPHandler != nil && net.ParseIP(host) == nil
 
 	if useMITM {
@@ -191,7 +194,13 @@ func handleHTTPConnect(w http.ResponseWriter, r *http.Request, opts ConnectOptio
 		return
 	}
 
-	upConn, dialErr := dialConnectFn(r.Context(), host, port, ipMode)
+	var upConn net.Conn
+	var dialErr error
+	if mode == ConnectModeTunnel {
+		upConn, dialErr = dialConnectFn(r.Context(), host, port, ipMode)
+	} else {
+		upConn, dialErr = dialByRouteDecision(r.Context(), host, port, ipMode, dec)
+	}
 	if dialErr != nil {
 		release()
 		writeConnectError(clientConn, http.StatusBadGateway, "Bad Gateway: "+dialErr.Error())
@@ -268,7 +277,7 @@ func serveMITMConnect(clientConn net.Conn, clientBuf *bufio.ReadWriter, targetHo
 		return
 	}
 
-	baseTLS := opts.CertStore.TLSConfig(opts.PortalCert)
+	baseTLS := opts.CertStore.TLSConfig()
 	tlsCfg := baseTLS.Clone()
 	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if hello.ServerName == "" {
@@ -282,7 +291,10 @@ func serveMITMConnect(clientConn net.Conn, clientBuf *bufio.ReadWriter, targetHo
 	err := tlsConn.HandshakeContext(ctx)
 	cancel()
 	if err != nil {
-		if !isExpectedConnError(err) && opts.CertStore != nil {
+		if IsClientCertRejectionError(err) {
+			RecordAutoNoMITM(targetHost, err.Error())
+			log.Printf("[Auto-Heal] %s rejected local CA (%v) -> switched to No-MITM Fragment tunnel for 30m", targetHost, err)
+		} else if !isExpectedConnError(err) && opts.CertStore != nil {
 			log.Printf("[CONNECT MITM] TLS handshake for %s failed: %v", targetHost, err)
 		}
 		return

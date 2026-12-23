@@ -1,12 +1,9 @@
 // Package cookie 负责管理上游与客户端之间的 Cookie 注入、内存缓存、登出过期清理与 Set-Cookie 域名改写。
-// 修复 #28：移除无鉴权控制面，并对 cookie_file 实施严格的受控目录校验，阻断任意文件读取外带风险。
 package cookie
 
 import (
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -54,38 +51,9 @@ func (j *Jar) Stats() (domainCount int, totalCookieCount int) {
 	return
 }
 
-// ReadFixedCookie 安全地获取预置 Cookie（修复 #28）：
-//   - 若 cookieVal 是形如 "k=v" 的原始 Cookie 字符串，直接返回；
-//   - 若通过 cookieFile 指定文件，仅允许读取受控 certs/ 目录下的纯文件名（禁止绝对路径、".." 路径穿越或任意系统路径读取）。
-func ReadFixedCookie(cookieVal, cookieFile string) string {
-	if cookieFile != "" {
-		if content, ok := readSafeCookieFile(cookieFile); ok {
-			return content
-		}
-		return ""
-	}
+// ReadFixedCookie 返回配置中的静态 Cookie 字符串（cookieFile 参数不再从磁盘读取任何文件）。
+func ReadFixedCookie(cookieVal, _ string) string {
 	return strings.TrimSpace(cookieVal)
-}
-
-func readSafeCookieFile(rawPath string) (string, bool) {
-	p := strings.TrimSpace(strings.TrimPrefix(rawPath, "file://"))
-	if p == "" || filepath.IsAbs(p) || strings.Contains(p, "..") || strings.ContainsAny(p, `/\:`+"\r\n") {
-		return "", false
-	}
-	clean := filepath.Clean(p)
-	baseName := filepath.Base(clean)
-	if baseName == "." || baseName == ".." || baseName != p {
-		return "", false
-	}
-	for _, candidate := range []string{
-		filepath.Join("certs", "l.moonchan.xyz", baseName),
-		filepath.Join("..", "certs", "l.moonchan.xyz", baseName),
-	} {
-		if content, err := os.ReadFile(candidate); err == nil && len(content) > 0 {
-			return strings.TrimSpace(string(content)), true
-		}
-	}
-	return "", false
 }
 
 // Seed 将配置中的静态 Cookie 字符串或 Netscape 格式 Cookie 内容播种到 Jar 中。

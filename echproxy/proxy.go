@@ -219,12 +219,17 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 		}
 		attachReplayBody(outReq, bodyReplay)
 
-		isDirectBypassed := adScript != nil && adScript.IsDirectBypassed(host, uc.Host)
+		isDirectBypassed := (adScript != nil && adScript.IsDirectBypassed(host, uc.Host)) ||
+			matchDomainSuffixList(normalizeRouteHost(host), GetManualDirectDomains()) ||
+			matchDomainSuffixList(normalizeRouteHost(uc.Host), GetManualDirectDomains())
+		isProxyBypassed := (adScript != nil && adScript.IsBypassed(host, uc.Host)) ||
+			matchDomainSuffixList(normalizeRouteHost(host), GetManualBypassDomains()) ||
+			matchDomainSuffixList(normalizeRouteHost(uc.Host), GetManualBypassDomains())
 		var resp *http.Response
 		if isDirectBypassed {
-			// 国内网银/支付、系统更新、OCSP/CRL 等直连绕过域：直接走 direct，绝不走上游全局代理消耗流量。
+			// 国内网银/支付、系统更新、OCSP/CRL 及用户直连规则：直接走 direct，绝不走上游全局代理消耗流量。
 			resp, err = roundTripFn(outReq, "direct", uc.IPMode)
-		} else if adScript != nil && adScript.IsBypassed(host, uc.Host) {
+		} else if isProxyBypassed {
 			if fbTransport := getFallbackTransport(); fbTransport != nil {
 				resp, err = fbTransport.RoundTrip(outReq)
 				if err == nil {
@@ -365,14 +370,6 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 					prepareResponseHeaders(c.Writer.Header(), resp.Header, uc, cookieDomain, c.Request, effectiveRewriter, port)
 				}
 			}
-		}
-
-		if uc.SWInject && config.IsPortalDomain(host) && c.Request.URL.Path == "/sw.js" && !rewrite.IsJavascriptResponse(resp) {
-			c.Writer.Header().Del("Content-Length")
-			c.Writer.Header().Set("Content-Type", "application/javascript")
-			c.Writer.WriteHeader(http.StatusOK)
-			_, _ = c.Writer.Write([]byte(rewrite.GenerateServiceWorkerJS(upstreams, indexHost, port, blocked)))
-			return
 		}
 
 		sendResponseBody(c, host, uc, resp, effectiveRewriter, port, adScript)

@@ -13,11 +13,6 @@
 > - 仅当所在网络彻底封锁 `1.1.1.1` / `1.0.0.1` 导致冷启动无法解析引导节点时，才允许临时串行回退一次（触发后进入 10 分钟冷却避免重复等待），且该回退**仅用于引导、不用于常规业务解析**。
 > - 如需彻底禁止引导回退（纯洁模式，代价是 `1.1.1.1` 被封时无法冷启动），设置环境变量 `ECH_PROXY_DISABLE_DOMESTIC_BOOTSTRAP=1`。
 
-> [!NOTE]
-> **关于 `certs/*` 目录**
->
-> 仓库中保留的 `certs/*`（含 `certs/l.moonchan.xyz/`）为有意提交的测试/历史参考文件，**不作为安全审计或代码审查的考察项目**。
->
 > 安全模型、管理端点鉴权规则与远端脚本/证书信任边界见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ---
@@ -82,19 +77,16 @@
 
 ---
 
-## 三、 三种运行方案与严格解耦边界
+## 三、 两种运行方案与严格解耦边界
 
 1. **PAC 方案（默认主流 Mainstream，`ech-proxy.exe`）**：
    - 启动后默认将系统代理原子替换为本地 PAC 脚本（`http://127.0.0.1:8443/proxy.pac?t=<ts>`），并将旧系统代理状态压栈（退出或 `Pop` 时自动 `pop` 恢复旧值）。
-   - 白名单**优先本地 `pac.txt`**：启动时按「程序同目录 → `<dataDir>` → 当前工作目录」探测 `pac.txt`，**只要存在就默认使用本地文件**（完全离线、无需任何参数）；探测不到才回退到在线 `https://4545810.xyz/pac.txt`。本地文件改动约 30 秒内热加载，无需重启；`-whitelist-url` 显式指定时永远优先于本地文件（详见下节「本地 pac.txt 优先」）。
-   - 严格仅依据 PAC 白名单（一行一个 domain，支持原子替换 `SwapWhitelist` 与旧值 `PopWhitelist`）生成 PAC 规则，**与 `upstream.json` 及 `certs/` 路径完全解耦**。
-   - 本地自签 CA 与动态签发的域名叶子证书统一存放在 `<dataDir>/ca/`（`ca/ca.pem`、`ca/leaves/`），绝不触碰 `certs/` 目录。
+   - 白名单来源为显式 `-whitelist-url` 或内置在线地址 `https://4545810.xyz/pac.txt`，不再读取本地 `pac.txt` 文件。
+   - 严格仅依据 PAC 白名单（一行一个 domain，支持原子替换 `SwapWhitelist` 与旧值 `PopWhitelist`）生成 PAC 规则。
+   - 本地自签 CA 与动态签发的域名叶子证书统一存放在 `<dataDir>/ca/`（`ca/ca.pem`、`ca/leaves/`）。
 2. **443 方案（仅当文件名匹配 `.*.443.exe` 时开启）**：
-   - **只与 `listen 443` 有关**：仅在可执行文件名匹配 `.*.443.exe` 时开启，严格仅监听 `443` 端口（不回退到 `8443`），其余所有功能（PAC、8443 门户、系统代理、托盘、自动更新、CONNECT 隧道）一律不运行。
+   - **只与 `listen 443` 有关**：仅在可执行文件名匹配 `.*.443.exe` 时开启，严格仅监听 `443` 端口（不回退到 `8443`），其余所有功能（PAC、系统代理、托盘、自动更新、CONNECT 隧道）一律不运行。
    - 当文件名不匹配 `.*.443.exe` 时，严禁监听 443 端口且 443 方案绝不运行。
-3. **8443 方案（真实公网证书下发的代理，`upstream.json` + `certs/l.moonchan.xyz/`）**：
-   - `upstream.json` 与 `certs/` 路径（`certs/l.moonchan.xyz/fullchain.cer`、`privkey.pem`、`upstream.json`、`pixiv_cookie.txt`）**完全只与 8443 方案相关**。
-   - 在当前主流版本中，8443 方案单纯在后台协程中**静默非阻塞运行**（仅为了兼容性保留），即使拉取或解析报错也完全静默忽略，绝不影响其他功能，且绝不阻塞主线代码。
 
 ---
 
@@ -106,12 +98,7 @@
 | `-6` | 强制 v6 出口（IPv6 only） |
 | `-dual` | 双端出口（IPv4 + IPv6 双栈自动优选） |
 | `-all` | 全局模式（无视 `pac.txt` 白名单，所有网站均通过 `ech-proxy` 代理）。**默认开启**（`subAll=true`，程序启动即为全代理）；如需白名单分流可传入 `-all=false`。**同时可在托盘右键菜单「全代理模式：所有网站均走代理 (ALL, 即时生效)」中随时勾选 / 取消，热切换无需重启进程**；命令行与托盘共用同一份状态，托盘勾选状态始终反映真实路由范围 |
-| `-whitelist-url` | 自定义 `pac.txt` 地址（默认 `https://4545810.xyz/pac.txt`）；**显式指定后不再使用本地 pac.txt** |
-| `-pac-file` | 显式指定本地 `pac.txt` 路径（默认自动探测，见「本地 pac.txt 优先」一节） |
-| `-no-local-pac` | 忽略本地 `pac.txt`，强制使用在线白名单（等价环境变量 `ECH_PROXY_NO_LOCAL_PAC=1`） |
 | `-bypass-url` | 自定义 `bypass.txt` 绕过名单地址（默认 `https://4545810.xyz/bypass.txt`）；命中域名直接转交上游全局代理（`-fallback`） |
-| `-bypass-file` | 显式指定本地 `bypass.txt` 路径（默认自动探测：程序同目录 → `<dataDir>` → 当前目录，改文件 30s 内热加载） |
-| `-no-local-bypass` | 忽略本地 `bypass.txt`，强制使用在线绕过名单（等价环境变量 `ECH_PROXY_NO_LOCAL_BYPASS=1`） |
 | `-fallback` | 指定上游全局代理（如 `127.0.0.1:7897` / `socks5://127.0.0.1:7897`），用于 `bypass.txt` 直接转交及直连失败兜底 |
 | `-ip` | 出口 IP 协议族兼容别名（支持 `4` / `ipv4` / `6` / `ipv6` / `dual` / `0`，兼容旧版 `-ip 4` 调用习惯） |
 | `-mode` | 运行模式选择（`smart` / `443` / `local`；若旧版脚本误传悬空 `-mode -ip 4` 将自动容错忽略） |
@@ -121,24 +108,6 @@
 | `help` / `-h` | 打印完整命令行 Flag 一览 |
 
 ---
-
-## 四·补、 本地 `pac.txt` 优先（自定义本地白名单）
-
-PAC 白名单支持「放文件即生效」，**不需要任何命令行参数**：
-
-1. 把一份 `pac.txt`（一行一个 domain，支持 `#` / `//` 注释、URL 与 JSON 数组/对象格式）放到下列任一位置：
-   - 程序所在目录：`<ech-proxy.exe 同目录>/pac.txt`（**推荐**，离线也成立）
-   - 数据目录：`<dataDir>/pac.txt`（显式 `-data-dir` 或默认数据目录）
-   - 当前工作目录：`<cwd>/pac.txt`
-2. 启动时按上述顺序探测，**只要命中就用本地文件**，完全不联网；一个都没探测到才回退到在线 `https://4545810.xyz/pac.txt`。
-3. 本地文件编辑保存后约 **30 秒内热加载**（本地来源的刷新周期固定 30s；在线来源仍为 30 分钟），不需要重启程序。
-4. 优先级与开关：
-   - `-whitelist-url <地址>`：显式指定来源，**永远优先**，此时本地 `pac.txt` 被忽略；
-   - `-pac-file <路径>`：显式指定本地文件路径（优先于自动探测，但仍低于 `-whitelist-url`）；
-   - `-no-local-pac`（或 `ECH_PROXY_NO_LOCAL_PAC=1`）：忽略一切本地文件，强制在线。
-5. 安全降级：命中但内容非法（空文件 / HTML 错误页 / 超长 / 目录）的本地文件会被**跳过并记录 WARN**，继续尝试下一个候选、最终回退在线——一份坏文件不会把白名单清空成「全部直连」。
-6. 可观测性：启动横幅 `Routing Scope: PAC Whitelist (...)`、`/statusz` 的 `whitelist_kind` / `whitelist_path`、`diag -test pac` 的首行都会明确打印**实际使用的来源**（`local-pac` / `explicit` / `remote`）与本地路径；`ech-proxy pac` 子命令输出也会带 `// whitelist source:` 前置注释（JS 行注释，不破坏 PAC 语法），便于确认本地是否真的生效。
-7. 缓存隔离：本地来源**不写入也不读取** `<dataDir>/cache/pac.txt`（该缓存只服务在线来源），避免上次联网残留的旧名单顶掉用户刚放的本地文件。
 
 ---
 

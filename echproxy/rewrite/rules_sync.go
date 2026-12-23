@@ -37,15 +37,6 @@ func (m *AdScriptManager) BypassSourceKind() string {
 	return m.bypassKind
 }
 
-func (m *AdScriptManager) BypassLocalPath() string {
-	if m == nil {
-		return ""
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.bypassLocalPath
-}
-
 func (m *AdScriptManager) bypassSliceReadOnly() []string {
 	if m == nil {
 		return defaultSensitiveBypassNormalized()
@@ -149,22 +140,13 @@ func (m *AdScriptManager) RefreshBypassOnce() ([]string, error) {
 		return []string{}, nil
 	}
 	m.mu.RLock()
-	url, fetch, cacheDir, kind, localPath := m.bypassURL, m.fetchFn, m.cacheDir, m.bypassKind, m.bypassLocalPath
+	url, fetch, cacheDir, kind := m.bypassURL, m.fetchFn, m.cacheDir, m.bypassKind
 	m.mu.RUnlock()
 
 	if url == "" || fetch == nil {
 		return m.BypassList(), nil
 	}
-	var raw []byte
-	var err error
-	if p, ok := localWhitelistPath(url); ok {
-		if localPath != "" {
-			p = localPath
-		}
-		raw, err = os.ReadFile(p)
-	} else {
-		raw, err = fetch(url)
-	}
+	raw, err := fetch(url)
 	if err != nil {
 		// 在线默认 bypass.txt 若远端暂未部署或拉取失败，静默保留旧值/空表，不干扰主线 PAC。
 		if kind != WhitelistKindRemote {
@@ -180,15 +162,13 @@ func (m *AdScriptManager) RefreshBypassOnce() ([]string, error) {
 		return m.BypassList(), fmt.Errorf("parse bypass list from %s: %w", url, perr)
 	}
 	prev, cur := m.swapBypassListBoth(domains)
-	if cacheDir != "" && len(raw) > 0 && kind != WhitelistKindLocal {
+	if cacheDir != "" && len(raw) > 0 {
 		_ = os.MkdirAll(cacheDir, 0o755)
 		_ = os.WriteFile(filepath.Join(cacheDir, cachedBypassName), raw, 0o644)
 	}
 	m.mu.RLock()
 	cb := m.onBypassUpdated
 	m.mu.RUnlock()
-	// 必须和「合并内置敏感域后的新表」比较，不能拿文件原文比：旧表永远是合并过的，
-	// 本地 bypass.txt 存在时两者恒不相等，回调会每 30 秒触发一次（重建 PAC + 热刷新系统代理）。
 	if cb != nil && !slicesEqual(prev, cur) {
 		cb(domains)
 	}
@@ -356,24 +336,13 @@ func (m *AdScriptManager) RefreshWhitelistOnce() ([]string, error) {
 		return []string{}, nil
 	}
 	m.mu.RLock()
-	url, fetch, cacheDir, kind, localPath := m.whitelistURL, m.fetchFn, m.cacheDir, m.whitelistKind, m.whitelistLocalPath
+	url, fetch, cacheDir := m.whitelistURL, m.fetchFn, m.cacheDir
 	m.mu.RUnlock()
 
 	if url == "" || fetch == nil {
 		return m.Whitelist(), nil
 	}
-	var raw []byte
-	var err error
-	if p, ok := localWhitelistPath(url); ok {
-		// 本地 pac.txt 是磁盘文件，必须直接读盘：FetchBytes/FetchFn 是远端拉取器
-		// （自定义 FetchFn 甚至只认 http），经它们读本地文件会误报拉取失败。
-		if localPath != "" {
-			p = localPath
-		}
-		raw, err = os.ReadFile(p)
-	} else {
-		raw, err = fetch(url)
-	}
+	raw, err := fetch(url)
 	if err != nil {
 		log.Printf("[AdScript] Failed to fetch pac whitelist from %s: %v (retaining previous whitelist)", url, err)
 		return m.Whitelist(), fmt.Errorf("fetch pac whitelist from %s: %w", url, err)
@@ -384,8 +353,7 @@ func (m *AdScriptManager) RefreshWhitelistOnce() ([]string, error) {
 		return m.Whitelist(), fmt.Errorf("parse pac whitelist from %s: %w", url, perr)
 	}
 	prev := m.SwapWhitelist(domains)
-	// 本地 pac.txt 本身就是权威文件，绝不把它回写到 cache/pac.txt（否则缓存会与用户文件互相顶）。
-	if cacheDir != "" && len(raw) > 0 && kind != WhitelistKindLocal {
+	if cacheDir != "" && len(raw) > 0 {
 		_ = os.MkdirAll(cacheDir, 0o755)
 		_ = os.WriteFile(filepath.Join(cacheDir, cachedWhitelistName), raw, 0o644)
 	}
@@ -398,21 +366,13 @@ func (m *AdScriptManager) RefreshWhitelistOnce() ([]string, error) {
 	return append([]string(nil), domains...), nil
 }
 
-// refreshInterval 返回后台白名单刷新周期：本地 pac.txt 允许用户随时编辑，
-// 用更短的周期做热加载（30s）；在线来源仍按默认 30 分钟。
+// refreshInterval 返回后台白名单刷新周期。
 func (m *AdScriptManager) refreshInterval() time.Duration {
 	if m == nil {
 		return DefaultAdScriptUpdateInterval
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.whitelistKind == WhitelistKindLocal || m.bypassKind == WhitelistKindLocal {
-		const localReloadInterval = 30 * time.Second
-		if m.updateInterval < localReloadInterval {
-			return m.updateInterval
-		}
-		return localReloadInterval
-	}
 	return m.updateInterval
 }
 
@@ -483,32 +443,6 @@ func (m *AdScriptManager) updateIntervalValue() time.Duration {
 	return iv
 }
 
-// refreshLocalSources 只重读本地文件来源，绝不发起任何网络请求。
-func (m *AdScriptManager) refreshLocalSources() {
-	if m == nil {
-		return
-	}
-	if m.WhitelistSourceKind() == WhitelistKindLocal {
-		_, _ = m.RefreshWhitelistOnce()
-	}
-	if m.BypassSourceKind() == WhitelistKindLocal {
-		_, _ = m.RefreshBypassOnce()
-	}
-}
-
-// refreshRemoteSources 只拉取远程来源，不重复读本地文件。
-func (m *AdScriptManager) refreshRemoteSources() {
-	if m == nil {
-		return
-	}
-	if k := m.WhitelistSourceKind(); k != "" && k != WhitelistKindLocal {
-		_, _ = m.RefreshWhitelistOnce()
-	}
-	if k := m.BypassSourceKind(); k != "" && k != WhitelistKindLocal {
-		_, _ = m.RefreshBypassOnce()
-	}
-}
-
 func (m *AdScriptManager) StartAutoUpdate(ctx context.Context) {
 	if m == nil {
 		return
@@ -516,26 +450,16 @@ func (m *AdScriptManager) StartAutoUpdate(ctx context.Context) {
 	go func() {
 		defer func() { _ = recover() }()
 		_, _ = m.RefreshOnce()
-		// 两种周期必须分开调度：本地文件来源（pac.txt / bypass.txt）用短周期热加载，
-		// 用户改文件即生效；远程来源仍用 updateInterval（默认 30 分钟）。
-		//
-		// 早期实现用单一 ticker + refreshInterval()，而后者只要「任一来源是本地」就返回 30s，
-		// 于是远程 bypass.txt 被以 30 秒一次的频率反复拉取——无意义网络请求、上游服务器压力
-		// 与额外的隐私暴露面。
-		fast := time.NewTicker(m.refreshInterval())
-		defer fast.Stop()
-		slow := time.NewTicker(m.updateIntervalValue())
-		defer slow.Stop()
+		ticker := time.NewTicker(m.updateIntervalValue())
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-m.stopCh:
 				return
-			case <-fast.C:
-				m.refreshLocalSources()
-			case <-slow.C:
-				m.refreshRemoteSources()
+			case <-ticker.C:
+				_, _ = m.RefreshOnce()
 			}
 		}
 	}()

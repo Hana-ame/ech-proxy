@@ -2,32 +2,16 @@ package echproxy
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	cloudflare_ech "github.com/Hana-ame/ech-proxy/echproxy/ech"
 	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
 )
-
-// setTLSCert 线程安全地记录后台加载到的真实证书。
-func (s *Server) setTLSCert(cert *tls.Certificate) {
-	s.tlsCertMu.Lock()
-	s.TLSCert = cert
-	s.tlsCertMu.Unlock()
-}
-
-// currentTLSCert 线程安全地取当前证书（可能为 nil，表示尚未加载完成）。
-func (s *Server) currentTLSCert() *tls.Certificate {
-	s.tlsCertMu.RLock()
-	defer s.tlsCertMu.RUnlock()
-	return s.TLSCert
-}
 
 // setPlainServer 记录双模监听里的明文 HTTP 服务，供 Shutdown/Close 关闭。
 func (s *Server) setPlainServer(srv *http.Server) {
@@ -94,15 +78,6 @@ func (s *Server) GetIPMode() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return netdial.EffectiveIPMode(s.Options.IPMode)
-}
-
-func isLocalFile(p string) bool {
-	p = strings.TrimSpace(strings.TrimPrefix(p, "file://"))
-	if p == "" || strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
-		return false
-	}
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
 }
 
 func listenWithFallback(primaryAddr, fallbackAddr string, allowOtherPort bool) (net.Listener, string, error) {

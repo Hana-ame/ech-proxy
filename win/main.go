@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Hana-ame/ech-proxy/echproxy"
+	"github.com/Hana-ame/ech-proxy/echproxy/config"
 )
 
 func main() {
@@ -52,10 +53,26 @@ func main() {
 	}
 	// 上游代理兜底必须在 action 分派之前生效：probe 等非服务类 action 不会进入 run()，
 	// 若放在 run() 内部，probe 拿到的 fallback 恒为空，「经上游代理可通」这条唯一出路会被漏诊。
+	// 加载持久化用户配置（<dataDir>/user_config.json）：命令行未显式指定时自动恢复上次在托盘/Web面板保存的配置
+	if !cmd.LocalProxy {
+		cfgDir := cmd.DataDir
+		if cfgDir == "" {
+			cfgDir, _ = echproxy.DefaultDataDir()
+		}
+		if ucfg, uerr := config.LoadUserConfig(cfgDir); uerr == nil && ucfg != nil {
+			if strings.TrimSpace(cmd.FallbackProxy) == "" && strings.TrimSpace(ucfg.FallbackProxy) != "" {
+				cmd.FallbackProxy = strings.TrimSpace(ucfg.FallbackProxy)
+			}
+			if ucfg.ECHHTTP3 != nil && !cmd.ECHHTTP3 {
+				cmd.ECHHTTP3 = *ucfg.ECHHTTP3
+			}
+		}
+	}
 	if fb := strings.TrimSpace(cmd.FallbackProxy); fb != "" {
 		echproxy.SetFallbackProxy(fb)
 		log.Printf("[fallback] upstream proxy configured explicitly: %s (fallback=%s)", fb, echproxy.GetFallbackProxy())
 	}
+	echproxy.SetECHHTTP3(cmd.ECHHTTP3)
 
 	if code := runToolAction(cmd, os.Stdout); code >= 0 {
 		os.Exit(code)
@@ -79,7 +96,6 @@ func main() {
 	}
 
 	echproxy.Debug = cmd.Verbose
-	echproxy.SetECHHTTP3(cmd.ECHHTTP3)
 
 	var srvErr error
 	srv, srvErr = echproxy.NewServer(serverOptionsFromCLI(cmd, logMgr))
@@ -98,13 +114,7 @@ func main() {
 	// 不打印出来用户无从判断到底用了本地还是在线，排查时只能猜。
 	if srv.AdScript != nil {
 		log.Printf("[PAC] whitelist source: %s (kind=%s)", srv.AdScript.WhitelistURL(), srv.AdScript.WhitelistSourceKind())
-		if p := srv.AdScript.WhitelistLocalPath(); p != "" {
-			log.Printf("[PAC] local pac.txt in use: %s (%d domains)", p, len(srv.AdScript.Whitelist()))
-		}
 		log.Printf("[PAC] bypass source: %s (kind=%s, %d domains)", srv.AdScript.BypassURL(), srv.AdScript.BypassSourceKind(), len(srv.AdScript.BypassList()))
-		if bp := srv.AdScript.BypassLocalPath(); bp != "" {
-			log.Printf("[PAC] local bypass.txt in use: %s (%d domains)", bp, len(srv.AdScript.BypassList()))
-		}
 	}
 
 	actualListenAddr := fmt.Sprintf("127.0.0.1:%d", srv.Port)
@@ -112,7 +122,7 @@ func main() {
 	if cmd.HTTPMode {
 		scheme = "http"
 	}
-	portalURL := fmt.Sprintf("%s://l.moonchan.xyz:%d", scheme, srv.Port)
+	panelURL := scheme + "://" + actualListenAddr
 	caPath := ""
 	if srv.CertStore != nil {
 		caPath = srv.CertStore.CAPath()
@@ -221,7 +231,7 @@ func main() {
 		defer sysProxyMgr.CleanupOnExit()
 
 		updater = NewUpdater(UpdaterOptions{})
-		if !cmd.NoAutoUpdate && !cmd.PortalMode {
+		if !cmd.NoAutoUpdate {
 			updater.StartAutoCheck(ctx)
 		}
 		defer func() {
@@ -239,7 +249,7 @@ func main() {
 
 	var stopTray = func() {}
 	if cmd.EnableTray && !cmd.LocalProxy {
-		trayCtrl := NewTrayController(actualListenAddr, portalURL, caPath, sysProxyMgr, nil, func() {
+		trayCtrl := NewTrayController(actualListenAddr, panelURL, caPath, sysProxyMgr, nil, func() {
 			stop()
 		})
 		trayCtrl.AdScript = srv.AdScript
@@ -267,10 +277,6 @@ func main() {
 		}
 	}
 	defer stopTray()
-
-	if cmd.PortalMode && !cmd.NoBrowser && !cmd.LocalProxy {
-		echproxy.SafeGo("OpenBrowser", func() { openBrowser(portalURL) })
-	}
 
 	select {
 	case <-ctx.Done():

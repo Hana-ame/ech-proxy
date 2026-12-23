@@ -23,6 +23,11 @@ name: CI
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+# Least privilege: this workflow only reads the repo and uploads artifacts.
+# Fork PRs do not receive repository secrets; the keyed Android job only runs
+# on maintainer-triggered workflow_dispatch.
+permissions:
+  contents: read
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -45,7 +50,6 @@ jobs:
           win:
             - 'win/**'
             - 'echproxy/**'
-            - 'certs/**'
             - 'go.mod'
             - 'go.sum'
             - '.github/workflows/ci.yml'
@@ -85,8 +89,6 @@ jobs:
         wait $PID1
         wait $PID2
         wait $PID3
-    - name: Validate upstream.json configuration
-      run: go run ./win check -config certs/l.moonchan.xyz/upstream.json
     - name: Run full unit & integration tests with race detector
       run: go test ./... -race -v -coverprofile=coverage.out
     - name: Setup Patched Go SDK for Windows 7 (XTLS/go-win7)
@@ -125,20 +127,14 @@ jobs:
         HELP_OUT="$(./ech-proxy-ci help)"
         echo "$HELP_OUT" | grep -q -- "-whitelist-url"
         echo "$HELP_OUT" | grep -q -- "-bypass-url"
-        echo "$HELP_OUT" | grep -q -- "-bypass-file"
-        echo "$HELP_OUT" | grep -q -- "-no-local-bypass"
         echo "$HELP_OUT" | grep -q -- "-ech-h3"
         echo "$HELP_OUT" | grep -q -- "-fallback"
-        ./ech-proxy-ci check -config certs/l.moonchan.xyz/upstream.json
-        printf 'claude.ai\n.openai.com\n' > /tmp/ci-bypass.txt
-        ./ech-proxy-ci pac -config certs/l.moonchan.xyz/upstream.json -no-local-pac -bypass-file /tmp/ci-bypass.txt -fallback 127.0.0.1:7890 > /tmp/ci-pac.js
+        ./ech-proxy-ci pac -fallback 127.0.0.1:7890 > /tmp/ci-pac.js
         grep -q "FindProxyForURL" /tmp/ci-pac.js
         grep -q "BYPASS_EXACT_HOSTS" /tmp/ci-pac.js
         grep -q "BYPASS_SUFFIX_RULES" /tmp/ci-pac.js
-        grep -q '"claude.ai"' /tmp/ci-pac.js
-        grep -q '"openai.com"' /tmp/ci-pac.js
         grep -q 'PROXY 127.0.0.1:7890' /tmp/ci-pac.js
-        rm -rf ./ech-proxy-ci /tmp/ci-bypass.txt /tmp/ci-pac.js
+        rm -rf ./ech-proxy-ci /tmp/ci-pac.js
     - name: Upload coverage report
       uses: actions/upload-artifact@v4
       with:
@@ -149,8 +145,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.go == 'true' }}
   win-build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
     - uses: actions/checkout@v4
     - name: Setup Go
@@ -389,8 +383,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.libech == 'true' }}
   android-build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
     - uses: actions/checkout@v4
     - name: Setup Java
@@ -479,6 +471,11 @@ jobs:
         KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         VERSION_NAME: ${{ github.ref_name }}
       run: |
+        # workflow_dispatch on a branch yields ref_name like feat/foo; slashes
+        # would turn outputFileName into nested paths so the release-dir glob
+        # below would miss the APKs. Sanitize before Gradle reads it.
+        VERSION_NAME="$(printf '%s' "${VERSION_NAME}" | tr '/' '-')"
+        export VERSION_NAME
         cd android
         ./gradlew assembleRelease --no-daemon
         mkdir -p app/build/outputs/apk/release

@@ -152,4 +152,4 @@ func probeViaFallback(host, path string, timeout time.Duration) (*http.Response,
 // probeDefaultModes 是 runTransportProbe 未指定 -transport 时逐个尝试的通道顺序：
 // 非 ECH 通道优先，ECH 通道最后（与线上 auto 的 SNI 阶段先于 ECH 阶段一致；
 // 带 0xfe0d ECH 扩展的连接可能触发短暂 RST 连坐，排在前面会污染后续诊断）。
-var probeDefaultModes = []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf", "ech-self"}
+var probeDefaultModes = []string{"direct", "fragment", "sni-front", "sni-none", "ech-cf", "ech-self", "quic"}

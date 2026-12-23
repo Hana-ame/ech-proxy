@@ -271,3 +271,13 @@ func doECHHTTP3(req *http.Request, ipMode string) (*http.Response, error) {
 	}
 	return resp, nil
 }
+
+// QUICDo 使用 QUIC（HTTP/3 + ECH）作为独立传输通道发起请求，
+// 与 direct / fragment / sni-front / sni-none / ech-cf / ech-self 平行。
+func QUICDo(req *http.Request, ipMode ...string) (*http.Response, error) {
+	mode := ""
+	if len(ipMode) > 0 {
+		mode = ipMode[0]
+	}
+	return doECHHTTP3(req, mode)
+}

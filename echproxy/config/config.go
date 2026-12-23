@@ -1,5 +1,5 @@
-// Package config 负责解析与匹配 8443 方案专属的 upstream.json 配置文件（certs/l.moonchan.xyz/upstream.json），
-// 同时为 PAC 主线方案与 443 方案提供无任何硬编码规则的原域名自动透传解析能力。
+// Package config 为 PAC 主线方案与 443 方案提供无任何硬编码规则的原域名自动透传解析能力，
+// 并管理持久化用户配置（user_config.json）。
 package config
 
 import (
@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -17,10 +15,7 @@ import (
 	"github.com/Hana-ame/orderedmap"
 )
 
-const (
-	DefaultConfigURL = "https://proxy.moonchan.xyz/Hana-ame/ech-proxy/refs/heads/main/certs/l.moonchan.xyz/upstream.json?proxy_host=raw.githubusercontent.com"
-	PortalDomain     = "l.moonchan.xyz"
-)
+const PortalDomain = "l.moonchan.xyz"
 
 func IsPortalDomain(host string) bool {
 	h := netdial.CleanHost(host)
@@ -189,28 +184,6 @@ func (c *Config) OrderSnapshot() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return append([]string(nil), c.UpstreamOrder...)
-}
-
-func Load(source string) (*Config, error) {
-	defaultSource := source == ""
-	if defaultSource {
-		source = DefaultConfigURL
-	}
-	buf, err := netdial.FetchBytes(source)
-	if err != nil {
-		if defaultSource {
-			for _, cand := range []string{
-				filepath.Join("certs", "l.moonchan.xyz", "upstream.json"),
-				filepath.Join("..", "certs", "l.moonchan.xyz", "upstream.json"),
-			} {
-				if localBuf, lerr := os.ReadFile(cand); lerr == nil && len(localBuf) > 0 {
-					return Parse(localBuf)
-				}
-			}
-		}
-		return nil, fmt.Errorf("fetch upstream config: %w", err)
-	}
-	return Parse(buf)
 }
 
 func Parse(buf []byte) (*Config, error) {

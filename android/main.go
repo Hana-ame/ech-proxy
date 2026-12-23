@@ -85,7 +85,6 @@ func StartProxy(bootstrapIP *C.char) uint16 {
 		Addr:            "127.0.0.1:8443",
 		AllowRandomPort: true,
 		HTTPMode:        true,
-		PortalMode:      false,
 		AllMode:         true,
 		BootstrapIP:     bootstrap,
 		IPMode:          os.Getenv("IP_MODE"),
@@ -93,8 +92,6 @@ func StartProxy(bootstrapIP *C.char) uint16 {
 		AllowConnect:    true,
 		DisableConnect:  false,
 		ConnectMode:     echproxy.ConnectModeNoMITM,
-		BypassFile:      strings.TrimSpace(os.Getenv("ECH_PROXY_BYPASS_FILE")),
-		PACFile:         strings.TrimSpace(os.Getenv("ECH_PROXY_PAC_FILE")),
 		SkipAdScript:    true,
 		Auth:            echproxy.AuthConfigFromEnv(),
 	})

@@ -2,10 +2,8 @@ package main
 
 func FlagOverviewText() string {
 	return `=== ech-proxy 命令行 Flag 一览 ===
-  三种运行方案（高内聚、完全解耦）:
-    ech-proxy.exe       [默认主流 PAC 方案] 本地 CA MITM + DoH/SNI/ECH/Fragment + pac.txt（默认 8443，自适应任意端口；8443 方案在后台静默兼容运行）
+  两种运行方案（高内聚、完全解耦）:
     .*.443.exe          [443 方案] 只与 listen 443 有关，仅监听 443 端口（本地 CA + SNI/ECH），其余功能一律不运行
-    *.8443.exe          [8443 方案] 公网真实证书门户反代（加载 certs/l.moonchan.xyz/ 与 upstream.json，静默非阻塞兼容）
 
   出口与路由模式 Flag:
     -4                  强制 v4 出口 (IPv4 only，默认)
@@ -17,14 +15,9 @@ func FlagOverviewText() string {
 
   远程配置 Flag:
     -whitelist-url      自定义 pac.txt 代理白名单地址（默认 https://4545810.xyz/pac.txt）
-                        （显式指定后不再使用本地 pac.txt）
-    -pac-file           显式指定本地 pac.txt 路径（默认自动探测：程序同目录 → 数据目录 → 当前目录）
-    -no-local-pac       忽略本地 pac.txt，强制使用在线白名单
                         本地 pac.txt 存在则默认优先使用：离线可用，改文件约 30s 内热加载，无需重启
     -bypass-url         自定义 bypass.txt 绕过名单地址（默认 https://4545810.xyz/bypass.txt）
                         命中 bypass.txt 的域名跳过 ech-proxy，直接走上游全局代理（-fallback）
-    -bypass-file        显式指定本地 bypass.txt 路径（默认自动探测：程序同目录 → 数据目录 → 当前目录）
-    -no-local-bypass    忽略本地 bypass.txt，强制使用在线绕过名单
 
   诊断子命令（一次性真实请求，不启动监听、不改系统代理与 hosts）:
     probe -host <域名>   逐通道诊断：direct / fragment / sni-front / sni-none / ech-cf / ech-self 各打一次并打印状态码与错误
@@ -41,7 +34,6 @@ func FlagOverviewText() string {
       transport 逐通道 HTTP（等价于 probe）
       cookie    原域名模式 Set-Cookie 透传：Domain 是否被改写成请求 host
       fallback  只测上游兜底代理（-fallback）能否打通
-      config    拉取/校验上游配置，打印目标域名命中的 upstream
       pac       目标域名在 PAC 白名单里是否命中
       all       依次跑 dns → tcp → tls → http → fallback
       例：ech-proxy diag -test dns -host manhuagui.com -ip 4

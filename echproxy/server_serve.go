@@ -186,9 +186,6 @@ func (s *Server) ServeAsync() error {
 func (s *Server) currentConnectOpts() ConnectOptions {
 	co := s.connectOpts
 	co.IPMode = cloudflare_ech.GetIPMode()
-	if s.CertStore != nil {
-		co.PortalCert = s.CertStore.PortalCert()
-	}
 	return co
 }
 
@@ -270,13 +267,11 @@ func (s *Server) PrintBanner(localIP string) {
 	switch {
 	case s.Options.LocalProxy:
 		fmt.Printf("  Scheme: 443 Local Transparent Proxy (.*.443.exe only)\n")
-	case s.Options.PortalMode:
-		fmt.Printf("  Scheme: 8443 Real-Cert Portal Proxy (Silent Compatibility / Mobile App)\n")
 	default:
 		fmt.Printf("  Scheme: PAC HTTPS MITM Proxy [Mainstream] (Local CA + DoH/SNI/ECH/Fragment + pac.txt + block.json + ads.js)\n")
 	}
 	fmt.Printf("  Listening: %s\n", s.Options.Addr)
-	if !s.Options.LocalProxy && !s.Options.PortalMode {
+	if !s.Options.LocalProxy {
 		if s.Options.AllMode {
 			fmt.Printf("  Routing Scope: ALL Mode (-all)\n")
 		} else {

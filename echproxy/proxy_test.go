@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -22,42 +21,6 @@ import (
 	"github.com/Hana-ame/ech-proxy/echproxy/rewrite"
 	"github.com/gin-gonic/gin"
 )
-
-// TestIssue17And26_UpstreamJSONAndPximgRouting 验证：
-// 1. 8443 方案的 certs/l.moonchan.xyz/upstream.json 语法与结构完整合法 (#26)，且通过严格静态校验 ValidateConfig (#8)；
-// 2. 在不加载 upstream.json 的 PAC 方案与 443 方案下（空 UpstreamMap），config.Resolve 对任意非 l.moonchan.xyz 域名执行纯粹的原域名自动透传，不内置任何特定域名硬编码。
-func TestIssue17And26_UpstreamJSONAndPximgRouting(t *testing.T) {
-	buf, err := os.ReadFile("../certs/l.moonchan.xyz/upstream.json")
-	if err != nil {
-		t.Fatalf("read upstream.json: %v", err)
-	}
-	if err := json.Unmarshal(buf, &map[string]any{}); err != nil {
-		t.Fatalf("upstream.json invalid JSON: %v", err)
-	}
-	issues, verr := ValidateConfig(buf)
-	if verr != nil || ConfigHasErrors(issues) {
-		t.Fatalf("ValidateConfig failed: err=%v issues=%s", verr, FormatConfigIssues(issues))
-	}
-	cfg, err := ParseConfig(buf)
-	if err != nil {
-		t.Fatalf("ParseConfig failed: %v", err)
-	}
-
-	for _, host := range []string{"pixiv.net", "www.pixiv.net", "account.pixiv.net", "accounts.pixiv.net", "api.sec.pixiv.net"} {
-		uc, ok := config.Resolve(cfg.Upstreams, host)
-		if !ok || uc.Host != host || uc.IPMode != "v4" {
-			t.Errorf("Pixiv host %s resolve mismatch: host=%q ip_mode=%q ok=%v", host, uc.Host, uc.IPMode, ok)
-		}
-	}
-
-	// 验证完全解耦（空 UpstreamMap）下，任意非门户域名（含 i.pximg.net 与 unlisted.example.org）纯透传且不内置任何硬编码 Referer
-	for _, h := range []string{"i.pximg.net", "unlisted.example.org"} {
-		autoUC, ok := config.Resolve(nil, h)
-		if !ok || autoUC.Host != h || autoUC.Mode != "auto" || autoUC.Referer != "" {
-			t.Errorf("decoupled Resolve(nil, %q) = %+v (ok=%v), want pure passthrough with empty Referer", h, autoUC, ok)
-		}
-	}
-}
 
 func TestIssue23_ForceHTTPSRedirectUpgrade(t *testing.T) {
 	h := http.Header{}
@@ -280,7 +243,7 @@ func TestIssue21AndAutoTransparentReverseProxy(t *testing.T) {
 		CertStore: store,
 		Port:      port,
 	})
-	tlsCfg := store.TLSConfig(nil)
+	tlsCfg := store.TLSConfig()
 	srv := &Server{
 		Config:    emptyCfg,
 		CertStore: store,
@@ -1044,7 +1007,7 @@ func TestDirectBypassDomainNeverFallsBackToUpstreamProxy(t *testing.T) {
 		return nil, fmt.Errorf("dial tcp: i/o timeout")
 	}
 
-	adMgr := NewAdScriptManager(AdScriptOptions{NoLocalPAC: true, NoLocalBypass: true})
+	adMgr := NewAdScriptManager(AdScriptOptions{})
 	engine := NewEngineWithOptions(EngineOptions{
 		Config:   &config.Config{},
 		AdScript: adMgr,

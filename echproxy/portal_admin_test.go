@@ -34,20 +34,20 @@ func TestAdminEndpointsRejectAnonymousRemote(t *testing.T) {
 	h := newAdminTestEngine(nil)
 
 	remote := "198.51.100.7:45678"
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/statusz", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/statusz", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote anonymous /statusz = %d, want 404", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/debug/log", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/debug/log", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote anonymous /debug/log = %d, want 404", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/debug/log?download=1", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/debug/log?download=1", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote anonymous /debug/log?download=1 = %d, want 404", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/debug/log?crash=1", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/debug/log?crash=1", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote anonymous /debug/log?crash=1 = %d, want 404", rec.Code)
 	}
 	// 不信任 X-Forwarded-For：伪造回环来源不能绕过管理端点限制。
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/statusz", "l.moonchan.xyz:8443", remote, map[string]string{"X-Forwarded-For": "127.0.0.1"}); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/statusz", "127.0.0.1:8443", remote, map[string]string{"X-Forwarded-For": "127.0.0.1"}); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote /statusz with spoofed X-Forwarded-For = %d, want 404", rec.Code)
 	}
 
@@ -60,10 +60,10 @@ func TestAdminEndpointsRejectAnonymousRemote(t *testing.T) {
 	}
 
 	// 公开端点不受影响：/proxy.pac、/healthz 供客户端/浏览器正常访问。
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/proxy.pac", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusOK {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/proxy.pac", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusOK {
 		t.Fatalf("remote /proxy.pac = %d, want 200", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/healthz", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusOK {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/healthz", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusOK {
 		t.Fatalf("remote /healthz = %d, want 200", rec.Code)
 	}
 }
@@ -74,16 +74,16 @@ func TestAdminEndpointsAllowAuthenticatedRemote(t *testing.T) {
 	h := newAdminTestEngine(&AuthConfig{Token: "secret-admin-token"})
 	remote := "198.51.100.7:45678"
 
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/statusz", "l.moonchan.xyz:8443", remote, nil); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/statusz", "127.0.0.1:8443", remote, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote no-cred /statusz = %d, want 404", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/statusz", "l.moonchan.xyz:8443", remote, map[string]string{"Authorization": "Bearer wrong-token"}); rec.Code != http.StatusNotFound {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/statusz", "127.0.0.1:8443", remote, map[string]string{"Authorization": "Bearer wrong-token"}); rec.Code != http.StatusNotFound {
 		t.Fatalf("remote wrong-token /statusz = %d, want 404", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/statusz", "l.moonchan.xyz:8443", remote, map[string]string{"Authorization": "Bearer secret-admin-token"}); rec.Code != http.StatusOK {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/statusz", "127.0.0.1:8443", remote, map[string]string{"Authorization": "Bearer secret-admin-token"}); rec.Code != http.StatusOK {
 		t.Fatalf("remote bearer /statusz = %d, want 200", rec.Code)
 	}
-	if rec := doAdminRequest(h, http.MethodGet, "http://l.moonchan.xyz:8443/debug/log", "l.moonchan.xyz:8443", remote, map[string]string{"Authorization": "Bearer secret-admin-token"}); rec.Code != http.StatusOK {
+	if rec := doAdminRequest(h, http.MethodGet, "http://127.0.0.1:8443/debug/log", "127.0.0.1:8443", remote, map[string]string{"Authorization": "Bearer secret-admin-token"}); rec.Code != http.StatusOK {
 		t.Fatalf("remote bearer /debug/log = %d, want 200", rec.Code)
 	}
 	// 回环客户端即使配置了认证也无需额外带凭据（托盘/本机浏览器行为不变）。

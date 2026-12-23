@@ -3,25 +3,18 @@ package main
 import (
 	"flag"
 	"fmt"
+	"github.com/Hana-ame/ech-proxy/echproxy"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-	"github.com/Hana-ame/ech-proxy/echproxy"
 )
 
-const (
-	exeSuffix443  = ".443.exe"
-	exeSuffix8443 = ".8443.exe"
-)
+const exeSuffix443 = ".443.exe"
 
 func filenameIs443(name string) bool {
 	return strings.HasSuffix(strings.ToLower(filepath.Base(name)), exeSuffix443)
-}
-
-func filenameIs8443(name string) bool {
-	return strings.HasSuffix(strings.ToLower(filepath.Base(name)), exeSuffix8443)
 }
 
 func exeNameIs443() bool {
@@ -35,10 +28,8 @@ type CLICommand struct {
 	Addr             string
 	FallbackAddr     string
 	LocalProxy       bool
-	PortalMode       bool
 	HTTPMode         bool
 	DataDir          string
-	ConfigURL        string
 	IPMode           string
 	ECHHTTP3         bool
 	BootstrapIP      string
@@ -46,7 +37,6 @@ type CLICommand struct {
 	Verbose          bool
 	AllowConnect     bool
 	ConnectMode      string
-	HostsFile        string
 	CAExportPath     string
 	SysProxy         SysProxyMode
 	EnableTray       bool
@@ -56,11 +46,7 @@ type CLICommand struct {
 	SkipAdBlock      bool
 	AdScriptURL      string
 	WhitelistURL     string
-	PACFile          string
-	NoLocalPAC       bool
 	BypassURL        string
-	BypassFile       string
-	NoLocalBypass    bool
 	AdultSitesURL    string
 	BlocklistURL     string
 	AdScriptInterval time.Duration
@@ -86,7 +72,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		getenv = os.Getenv
 	}
 	is443 := filenameIs443(progName)
-	is8443 := filenameIs8443(progName)
 	action := "run"
 	subMode := ""
 	subAll := true
@@ -107,13 +92,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 				return CLICommand{}, fmt.Errorf("文件名 %q 不匹配 .*.443.exe：禁止开启 443 方案", filepath.Base(progName))
 			}
 			subMode, restArgs = "local", restArgs[1:]
-		case "portal", "8443":
-			if !is8443 {
-				return CLICommand{}, fmt.Errorf("文件名 %q 不包含 .8443.exe：显式 portal 子命令要求文件名为 *.8443.exe（默认二进制已在后台静默兼容运行 8443 方案）", filepath.Base(progName))
-			}
-			subMode, restArgs = "portal", restArgs[1:]
-		case "check", "validate":
-			action, restArgs = "check", restArgs[1:]
 		case "probe":
 			action, restArgs = "probe", restArgs[1:]
 		case "diag", "test":
@@ -122,18 +100,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 			action, restArgs = "pac", restArgs[1:]
 		case "version":
 			action, restArgs = "version", restArgs[1:]
-		case "hosts":
-			action, restArgs = "hosts-print", restArgs[1:]
-			if len(restArgs) > 0 && !strings.HasPrefix(restArgs[0], "-") {
-				switch strings.ToLower(restArgs[0]) {
-				case "print", "show":
-					action, restArgs = "hosts-print", restArgs[1:]
-				case "apply", "install", "sync":
-					action, restArgs = "hosts-apply", restArgs[1:]
-				case "clean", "remove", "uninstall":
-					action, restArgs = "hosts-clean", restArgs[1:]
-				}
-			}
 		case "ca", "cert":
 			action, restArgs = "ca-status", restArgs[1:]
 			if len(restArgs) > 0 && !strings.HasPrefix(restArgs[0], "-") {
@@ -219,7 +185,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	addr := fs.String("addr", defaultAddr, "监听地址")
 	localProxy := fs.Bool("local", is443, "启用 443 模式")
 	dataDir := fs.String("data-dir", getenv("ECH_PROXY_DATA_DIR"), "数据目录")
-	configURL := fs.String("config", getenv("ECH_PROXY_CONFIG"), "upstream.json 地址")
 	ipModeFlag := fs.String("ipmode", defaultIPModeEnv, "出口协议族")
 	ipModeDash := fs.String("ip-mode", "", "出口协议族别名")
 	ipModeShort := fs.String("ip", "", "出口协议族别名 (-ip 4 / -ip 6 / -ip dual)")
@@ -231,13 +196,7 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	noTray := fs.Bool("no-tray", false, "禁用托盘")
 	hideConsole := fs.Bool("hide-console", false, "隐藏控制台")
 	whitelistURL := fs.String("whitelist-url", defaultWhitelistEnv, "pac.txt 地址")
-	// 本地 pac.txt 优先：默认自动探测程序同目录 / 数据目录 / 当前目录下的 pac.txt，
-	// 存在即用它（离线可用），不存在才用 -whitelist-url / 内置在线地址。
-	pacFile := fs.String("pac-file", getenv("ECH_PROXY_PAC_FILE"), "本地 pac.txt 路径（存在则默认优先使用）")
-	noLocalPAC := fs.Bool("no-local-pac", envBool(getenv("ECH_PROXY_NO_LOCAL_PAC")), "忽略本地 pac.txt，强制使用在线白名单")
 	bypassURL := fs.String("bypass-url", getenv("ECH_PROXY_BYPASS_URL"), "bypass.txt 地址（命中域名直接转交上游全局代理）")
-	bypassFile := fs.String("bypass-file", getenv("ECH_PROXY_BYPASS_FILE"), "本地 bypass.txt 路径（存在则默认优先使用）")
-	noLocalBypass := fs.Bool("no-local-bypass", envBool(getenv("ECH_PROXY_NO_LOCAL_BYPASS")), "忽略本地 bypass.txt，强制使用在线绕过名单")
 	adultSitesURL := fs.String("adult-sites-url", getenv("ECH_PROXY_ADULT_SITES_URL"), "自定义站点清单地址")
 	adultDomainsAlias := fs.String("adult-domains-url", "", "pac.txt 别名")
 	blocklistURL := fs.String("blocklist-url", getenv("ECH_PROXY_BLOCKLIST_URL"), "自定义补充规则地址")
@@ -255,11 +214,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	logDir := fs.String("log-dir", getenv("ECH_PROXY_LOG_DIR"), "日志目录")
 	logFile := fs.String("log-file", getenv("ECH_PROXY_LOG_FILE"), "日志文件")
 	noLogFile := fs.Bool("no-log-file", envBool(getenv("ECH_PROXY_NO_LOG_FILE")), "禁用日志文件")
-	checkConfig := fs.Bool("check-config", false, "校验配置")
-	hostsPrint := fs.Bool("hosts-print", false, "打印 hosts")
-	hostsApply := fs.Bool("hosts-apply", false, "写入 hosts")
-	hostsClean := fs.Bool("hosts-clean", false, "清理 hosts")
-	hostsFile := fs.String("hosts-file", "", "hosts 路径")
 	caExport := fs.String("ca-export", "", "导出 CA")
 	caInstall := fs.Bool("ca-install", false, "安装 CA")
 	caUninstall := fs.Bool("ca-uninstall", false, "卸载 CA")
@@ -292,14 +246,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	switch {
 	case *updateNow || *checkUpdateAlias:
 		action = "update"
-	case *checkConfig:
-		action = "check"
-	case *hostsApply:
-		action = "hosts-apply"
-	case *hostsClean:
-		action = "hosts-clean"
-	case *hostsPrint:
-		action = "hosts-print"
 	case *caInstall:
 		action = "ca-install"
 	case *caUninstall:
@@ -318,7 +264,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	}
 
 	allMode := *allFlag
-	portalMode := is8443
 	resolvedMode := strings.ToLower(strings.TrimSpace(*modeFlag))
 	switch resolvedMode {
 	case "all", "global":
@@ -333,16 +278,9 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		}
 	case "http":
 		*httpMode = true
-	case "portal", "8443":
-		if !is8443 {
-			return CLICommand{}, fmt.Errorf("文件名 %q 不包含 .8443.exe：8443 方案要求文件名为 *.8443.exe", filepath.Base(progName))
-		}
-		*localProxy, portalMode = false, true
 	case "", "smart", "auto", "whitelist":
 		if is443 {
 			*localProxy, resolvedMode = true, "local"
-		} else if is8443 {
-			*localProxy, portalMode, resolvedMode = false, true, "portal"
 		} else if *httpMode {
 			resolvedMode = "http"
 		} else {
@@ -363,7 +301,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	} else {
 		// 在命名为 .*.443.exe 的时候，只有 443 方案（listen 443）会被开启，其他都不会运行
 		*localProxy = true
-		portalMode = false
 		if !echproxy.IsPort443(*addr) {
 			return CLICommand{}, fmt.Errorf("443 方案 (.*.443.exe) 只与 listen 443 有关，禁止监听非 443 端口 (%s)", *addr)
 		}
@@ -415,8 +352,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 			return CLICommand{}, err
 		}
 		sysProxyMode = m
-	} else if portalMode {
-		sysProxyMode = SysProxyOff
 	} else {
 		sysProxyMode = SysProxyPAC
 	}
@@ -440,10 +375,8 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		Addr:             *addr,
 		FallbackAddr:     fallbackAddr,
 		LocalProxy:       *localProxy,
-		PortalMode:       portalMode,
 		HTTPMode:         *httpMode,
 		DataDir:          *dataDir,
-		ConfigURL:        *configURL,
 		IPMode:           normalizedIPMode,
 		ECHHTTP3:         *echH3Flag,
 		BootstrapIP:      *localIP,
@@ -451,7 +384,6 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		Verbose:          *verbose,
 		AllowConnect:     allowConn,
 		ConnectMode:      *connectMode,
-		HostsFile:        *hostsFile,
 		CAExportPath:     *caExport,
 		SysProxy:         sysProxyMode,
 		EnableTray:       enableTray,
@@ -461,11 +393,7 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 		SkipAdBlock:      *skipAdBlock,
 		AdScriptURL:      strings.TrimSpace(*adScriptURL),
 		WhitelistURL:     resolvedWhitelistURL,
-		PACFile:          strings.TrimSpace(*pacFile),
-		NoLocalPAC:       *noLocalPAC,
 		BypassURL:        strings.TrimSpace(*bypassURL),
-		BypassFile:       strings.TrimSpace(*bypassFile),
-		NoLocalBypass:    *noLocalBypass,
 		AdultSitesURL:    strings.TrimSpace(*adultSitesURL),
 		BlocklistURL:     strings.TrimSpace(*blocklistURL),
 		AdScriptInterval: *adScriptInterval,

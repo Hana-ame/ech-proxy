@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"log"
+	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
 )
 
 type AdScriptOptions struct {
@@ -28,20 +27,10 @@ type AdScriptOptions struct {
 	FetchFn            func(string) ([]byte, error)
 	OnWhitelistUpdated func([]string)
 
-	// PACFile 是显式指定的本地 pac.txt 路径（-pac-file / ECH_PROXY_PAC_FILE）。
-	PACFile string
-	// NoLocalPAC 为 true 时忽略一切本地 pac.txt，直接用在线白名单（-no-local-pac）。
-	NoLocalPAC bool
 	// BypassURL 是显式指定的 bypass.txt 地址（-bypass-url / ECH_PROXY_BYPASS_URL）。
 	BypassURL string
-	// BypassFile 是显式指定的本地 bypass.txt 路径（-bypass-file / ECH_PROXY_BYPASS_FILE）。
-	BypassFile string
-	// NoLocalBypass 为 true 时忽略一切本地 bypass.txt，直接使用在线地址（-no-local-bypass）。
-	NoLocalBypass bool
 	// OnBypassUpdated 在 bypass.txt 更新后触发（用于热刷新系统 PAC）。
 	OnBypassUpdated func([]string)
-	// DataDir 是数据目录，用于探测 <dataDir>/pac.txt 与 <dataDir>/bypass.txt；可为空。
-	DataDir string
 }
 
 type AdScriptManager struct {
@@ -51,18 +40,15 @@ type AdScriptManager struct {
 	allMode      atomic.Bool
 	scriptURL    string
 	whitelistURL string
-	// whitelistKind 记录 whitelistURL 的来源类别（explicit / local-pac / remote）。
-	whitelistKind string
-	// whitelistLocalPath 是命中的本地 pac.txt 绝对路径（非本地来源时为空）。
-	whitelistLocalPath string
-	bypassURL          string
-	bypassKind         string
-	bypassLocalPath    string
-	adultSitesURL      string
-	blocklistURL       string
-	updateInterval     time.Duration
-	cacheDir           string
-	fetchFn            func(string) ([]byte, error)
+	// whitelistKind 记录 whitelistURL 的来源类别（explicit / remote）。
+	whitelistKind  string
+	bypassURL      string
+	bypassKind     string
+	adultSitesURL  string
+	blocklistURL   string
+	updateInterval time.Duration
+	cacheDir       string
+	fetchFn        func(string) ([]byte, error)
 
 	onWhitelistUpdated func([]string)
 	onBypassUpdated    func([]string)
@@ -88,27 +74,9 @@ func NewAdScriptManager(opts AdScriptOptions) *AdScriptManager {
 	if scriptURL == "" {
 		scriptURL = DefaultAdScriptURL
 	}
-	// PAC 白名单来源：本地 pac.txt 存在则默认用本地（issue：自定义本地 text 文件），
-	// 否则回退到在线 DefaultWhitelistURL。显式 -whitelist-url 永远优先。
-	src := ResolveWhitelistSource(WhitelistSourceOptions{
-		ExplicitURL:  strings.TrimSpace(opts.WhitelistURL),
-		ExplicitPath: strings.TrimSpace(opts.PACFile),
-		DataDir:      strings.TrimSpace(opts.DataDir),
-		DisableLocal: opts.NoLocalPAC,
-	})
+	src := ResolveWhitelistSource(WhitelistSourceOptions{ExplicitURL: strings.TrimSpace(opts.WhitelistURL)})
 	whiteURL := src.URL
-	for _, w := range src.Warnings {
-		log.Printf("[AdScript] %s", w)
-	}
-	bypassSrc := ResolveBypassSource(WhitelistSourceOptions{
-		ExplicitURL:  strings.TrimSpace(opts.BypassURL),
-		ExplicitPath: strings.TrimSpace(opts.BypassFile),
-		DataDir:      strings.TrimSpace(opts.DataDir),
-		DisableLocal: opts.NoLocalBypass,
-	})
-	for _, w := range bypassSrc.Warnings {
-		log.Printf("[AdScript] bypass: %s", w)
-	}
+	bypassSrc := ResolveBypassSource(WhitelistSourceOptions{ExplicitURL: strings.TrimSpace(opts.BypassURL)})
 	adultURL := strings.TrimSpace(opts.AdultSitesURL)
 	if adultURL == "" {
 		adultURL = DefaultAdultSitesURL
@@ -127,19 +95,17 @@ func NewAdScriptManager(opts AdScriptOptions) *AdScriptManager {
 	}
 
 	m := &AdScriptManager{
-		scriptURL:          scriptURL,
-		whitelistURL:       whiteURL,
-		whitelistKind:      src.Kind,
-		whitelistLocalPath: src.LocalPath,
-		bypassURL:          bypassSrc.URL,
-		bypassKind:         bypassSrc.Kind,
-		bypassLocalPath:    bypassSrc.LocalPath,
-		adultSitesURL:      adultURL,
-		blocklistURL:       blockURL,
-		updateInterval:     interval,
-		cacheDir:           strings.TrimSpace(opts.CacheDir),
-		fetchFn:            fetchFn,
-		stopCh:             make(chan struct{}),
+		scriptURL:      scriptURL,
+		whitelistURL:   whiteURL,
+		whitelistKind:  src.Kind,
+		bypassURL:      bypassSrc.URL,
+		bypassKind:     bypassSrc.Kind,
+		adultSitesURL:  adultURL,
+		blocklistURL:   blockURL,
+		updateInterval: interval,
+		cacheDir:       strings.TrimSpace(opts.CacheDir),
+		fetchFn:        fetchFn,
+		stopCh:         make(chan struct{}),
 	}
 	emptyWL := []string{}
 	m.whitelistPtr.Store(&emptyWL)
@@ -158,44 +124,15 @@ func NewAdScriptManager(opts AdScriptOptions) *AdScriptManager {
 		if cached, err := os.ReadFile(filepath.Join(m.cacheDir, cachedScriptName)); err == nil && isValidAdScript(cached) {
 			m.setScriptLocked(cached, "cache")
 		}
-		// 本地 pac.txt（或显式本地路径）是白名单的唯一权威来源，绝不让本地 cache/pac.txt
-		// 里的旧远程缓存覆盖它：否则用户放下的自定义 pac.txt 会被上次联网残留顶掉。
-		if src.LocalPath == "" {
-			if cachedWL, err := os.ReadFile(filepath.Join(m.cacheDir, cachedWhitelistName)); err == nil {
-				if domains, perr := ParseDomainList(cachedWL); perr == nil && len(domains) > 0 {
-					m.SwapWhitelist(domains)
-				}
-			}
-		}
-		if bypassSrc.LocalPath == "" {
-			if cachedBP, err := os.ReadFile(filepath.Join(m.cacheDir, cachedBypassName)); err == nil {
-				if domains, perr := ParseDomainList(cachedBP); perr == nil && len(domains) > 0 {
-					m.SwapBypassList(domains)
-				}
-			}
-		}
-	}
-	if src.LocalPath != "" {
-		// 本地文件同步读取，保证 /proxy.pac 从第一帧起就是本地清单（不依赖后台刷新时序）。
-		if raw, err := os.ReadFile(src.LocalPath); err == nil {
-			if domains, perr := ParseDomainList(raw); perr == nil {
+		if cachedWL, err := os.ReadFile(filepath.Join(m.cacheDir, cachedWhitelistName)); err == nil {
+			if domains, perr := ParseDomainList(cachedWL); perr == nil && len(domains) > 0 {
 				m.SwapWhitelist(domains)
-			} else {
-				log.Printf("[AdScript] parse local pac.txt %s: %v", src.LocalPath, perr)
 			}
-		} else {
-			log.Printf("[AdScript] read local pac.txt %s: %v", src.LocalPath, err)
 		}
-	}
-	if bypassSrc.LocalPath != "" {
-		if raw, err := os.ReadFile(bypassSrc.LocalPath); err == nil {
-			if domains, perr := ParseDomainList(raw); perr == nil {
+		if cachedBP, err := os.ReadFile(filepath.Join(m.cacheDir, cachedBypassName)); err == nil {
+			if domains, perr := ParseDomainList(cachedBP); perr == nil && len(domains) > 0 {
 				m.SwapBypassList(domains)
-			} else {
-				log.Printf("[AdScript] parse local bypass.txt %s: %v", bypassSrc.LocalPath, perr)
 			}
-		} else {
-			log.Printf("[AdScript] read local bypass.txt %s: %v", bypassSrc.LocalPath, err)
 		}
 	}
 	return m
@@ -356,16 +293,6 @@ func (m *AdScriptManager) WhitelistSourceKind() string {
 	return m.whitelistKind
 }
 
-// WhitelistLocalPath 返回命中的本地 pac.txt 绝对路径（来源非本地时为空）。
-func (m *AdScriptManager) WhitelistLocalPath() string {
-	if m == nil {
-		return ""
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.whitelistLocalPath
-}
-
 // WhitelistSourceLabel 返回给横幅 / 诊断 / 前端展示的简短来源描述。
 func (m *AdScriptManager) WhitelistSourceLabel() string {
 	if m == nil {
@@ -374,15 +301,7 @@ func (m *AdScriptManager) WhitelistSourceLabel() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	switch m.whitelistKind {
-	case WhitelistKindLocal:
-		if m.whitelistLocalPath != "" {
-			return "local pac.txt (" + m.whitelistLocalPath + ")"
-		}
-		return "local pac.txt"
 	case WhitelistKindExplicit:
-		if m.whitelistLocalPath != "" {
-			return "explicit pac.txt (" + m.whitelistLocalPath + ")"
-		}
 		return "explicit (" + m.whitelistURL + ")"
 	default:
 		return m.whitelistURL
@@ -454,4 +373,3 @@ func (m *AdScriptManager) IsWhitelisted(hosts ...string) bool {
 	}
 	return false
 }
-

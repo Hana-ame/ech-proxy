@@ -372,14 +372,6 @@ func ProxyHandlerWithConfig(cfg *config.Config, auth *AuthConfig, adScript *rewr
 			}
 		}
 
-		if uc.SWInject && config.IsPortalDomain(host) && c.Request.URL.Path == "/sw.js" && !rewrite.IsJavascriptResponse(resp) {
-			c.Writer.Header().Del("Content-Length")
-			c.Writer.Header().Set("Content-Type", "application/javascript")
-			c.Writer.WriteHeader(http.StatusOK)
-			_, _ = c.Writer.Write([]byte(rewrite.GenerateServiceWorkerJS(upstreams, indexHost, port, blocked)))
-			return
-		}
-
 		sendResponseBody(c, host, uc, resp, effectiveRewriter, port, adScript)
 	}
 }

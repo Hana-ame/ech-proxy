@@ -3,7 +3,6 @@ package echproxy
 import (
 	"context"
 	_ "embed"
-	"html"
 	"net"
 	"net/http"
 	"os"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/Hana-ame/ech-proxy/echproxy/certstore"
 	"github.com/Hana-ame/ech-proxy/echproxy/config"
-	"github.com/Hana-ame/ech-proxy/echproxy/cookie"
 	cloudflare_ech "github.com/Hana-ame/ech-proxy/echproxy/ech"
 	"github.com/Hana-ame/ech-proxy/echproxy/logger"
 	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
@@ -24,10 +22,7 @@ import (
 //go:embed assets/index.html
 var indexHTML string
 
-const (
-	indexHost   = "l.moonchan.xyz"
-	defaultPort = "8443"
-)
+const defaultPort = "8443"
 
 type EngineOptions struct {
 	Config    *config.Config
@@ -73,7 +68,6 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 	r.SetTrustedProxies(nil)
 	r.Use(gin.Recovery(), corsMiddleware())
 
-	seedCookiesFromConfig(cfg)
 	proxyHandler := ProxyHandlerWithConfig(cfg, opts.Auth, opts.AdScript)
 
 	r.Use(func(c *gin.Context) {
@@ -181,11 +175,9 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 			blocklistCount = len(bl.Domains) + len(bl.Selectors)
 			whitelistSource = opts.AdScript.WhitelistURL()
 			whitelistKind = opts.AdScript.WhitelistSourceKind()
-			whitelistPath = opts.AdScript.WhitelistLocalPath()
 			bypassCount = len(opts.AdScript.BypassList())
 			bypassSource = opts.AdScript.BypassURL()
 			bypassKind = opts.AdScript.BypassSourceKind()
-			bypassPath = opts.AdScript.BypassLocalPath()
 		}
 		logFile := ""
 		if opts.Logger != nil {
@@ -195,39 +187,39 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 		}
 		upstreams, _ := cfg.Snapshot()
 		c.JSON(http.StatusOK, gin.H{
-			"status":            "ok",
-			"upstreams":         len(upstreams),
-			"ca_path":           caPath,
-			"ca_valid_until":    caValid,
-			"active_tunnels":    activeTunnels,
-			"auth_enabled":      opts.Auth != nil && opts.Auth.Enabled(),
-			"all_mode":          allMode,
-			"ip_mode":           netdial.FormatIPMode(cloudflare_ech.GetIPMode()),
-			"ech_h3_enabled":    cloudflare_ech.GetECHHTTP3(),
-			"doh_primary":       cloudflare_ech.PrimaryDoHURL(),
-			"doh_secondary":     cloudflare_ech.SecondaryDoHURL(),
-			"ad_script_enabled": adEnabled,
-			"skip_ad_script":    skipAdScript,
-			"skip_ad_block":     skipAdBlock,
-			"ad_script_source":  adSource,
-			"ad_script_version": adVersion,
-			"whitelist_count":   whitelistCount,
-			"whitelist_source":  whitelistSource,
-			"whitelist_kind":    whitelistKind,
-			"whitelist_path":    whitelistPath,
-			"bypass_count":      bypassCount,
-			"bypass_source":     bypassSource,
-			"bypass_kind":       bypassKind,
-			"bypass_path":       bypassPath,
-			"fallback_hits":     FallbackHitCount(),
-			"adult_sites_count":       adultSitesCount,
-			"blocklist_count":         blocklistCount,
-			"log_file":                logFile,
-			"socks5_enabled":          true,
-			"no_mitm_auto_healed":     len(ListAutoNoMITM()),
-			"route_cache_count":       cloudflare_ech.RouteCacheCount(),
-			"pinned_routes_count":     len(cloudflare_ech.ListPinnedRoutes()),
-			"fallback_proxy":          GetFallbackProxy(),
+			"status":              "ok",
+			"upstreams":           len(upstreams),
+			"ca_path":             caPath,
+			"ca_valid_until":      caValid,
+			"active_tunnels":      activeTunnels,
+			"auth_enabled":        opts.Auth != nil && opts.Auth.Enabled(),
+			"all_mode":            allMode,
+			"ip_mode":             netdial.FormatIPMode(cloudflare_ech.GetIPMode()),
+			"ech_h3_enabled":      cloudflare_ech.GetECHHTTP3(),
+			"doh_primary":         cloudflare_ech.PrimaryDoHURL(),
+			"doh_secondary":       cloudflare_ech.SecondaryDoHURL(),
+			"ad_script_enabled":   adEnabled,
+			"skip_ad_script":      skipAdScript,
+			"skip_ad_block":       skipAdBlock,
+			"ad_script_source":    adSource,
+			"ad_script_version":   adVersion,
+			"whitelist_count":     whitelistCount,
+			"whitelist_source":    whitelistSource,
+			"whitelist_kind":      whitelistKind,
+			"whitelist_path":      whitelistPath,
+			"bypass_count":        bypassCount,
+			"bypass_source":       bypassSource,
+			"bypass_kind":         bypassKind,
+			"bypass_path":         bypassPath,
+			"fallback_hits":       FallbackHitCount(),
+			"adult_sites_count":   adultSitesCount,
+			"blocklist_count":     blocklistCount,
+			"log_file":            logFile,
+			"socks5_enabled":      true,
+			"no_mitm_auto_healed": len(ListAutoNoMITM()),
+			"route_cache_count":   cloudflare_ech.RouteCacheCount(),
+			"pinned_routes_count": len(cloudflare_ech.ListPinnedRoutes()),
+			"fallback_proxy":      GetFallbackProxy(),
 		})
 	})
 
@@ -289,7 +281,6 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 		c.String(http.StatusOK, pac)
 	})
-
 
 	// 本地控制面板 API（全部受 adminRequestAllowed 保护：仅本机回环或已认证远程客户端可访问）
 	r.GET("/api/config", func(c *gin.Context) {
@@ -428,14 +419,8 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "cleared": host})
 	})
 
-	r.GET("/hosts.txt", func(c *gin.Context) {
-		ip := c.DefaultQuery("ip", "127.0.0.1")
-		c.Header("Content-Type", "text/plain; charset=utf-8")
-		c.String(http.StatusOK, config.GenerateHostsBlock(cfg, ip))
-	})
-
 	r.GET("/", func(c *gin.Context) {
-		servePortal(c, cfg)
+		servePanel(c)
 	})
 
 	r.NoRoute(proxyHandler)
@@ -444,7 +429,7 @@ func NewEngineWithOptions(opts EngineOptions) *gin.Engine {
 
 func isPortalOrLocalAdminHost(host string) bool {
 	h := netdial.CleanHost(host)
-	return h == indexHost || h == "localhost" || h == "127.0.0.1" || h == "::1" || net.ParseIP(h) != nil
+	return h == "localhost" || h == "127.0.0.1" || h == "::1" || net.ParseIP(h) != nil
 }
 
 // adminRequestAllowed 判定管理/诊断类端点是否允许当前请求访问：
@@ -487,76 +472,8 @@ func corsMiddleware() gin.HandlerFunc {
 	}
 }
 
-func seedCookiesFromConfig(cfg *config.Config) {
-	upstreams, _ := cfg.Snapshot()
-	for entry, uc := range upstreams {
-		// 仅对 8443 门户域名条目播种预置 Cookie，绝不污染原域名模式
-		if !config.IsPortalDomain(entry) {
-			continue
-		}
-		if raw := cookie.ReadFixedCookie(uc.Cookie, uc.CookieFile); raw != "" {
-			cookie.DefaultJar.Seed(uc.Host, raw)
-		}
-		if w := uc.Wildcard; w != nil {
-			if raw := cookie.ReadFixedCookie(w.Cookie, w.CookieFile); raw != "" {
-				cookie.DefaultJar.Seed(strings.TrimPrefix(w.UpstreamSuffix, "."), raw)
-			}
-		}
-	}
-}
-
-func servePortal(c *gin.Context, cfg *config.Config) {
-	page := strings.Replace(indexHTML, "{{UPSTREAMS}}", renderUpstreamList(cfg, c.Request.Host), 1)
+func servePanel(c *gin.Context) {
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	rewrite.ApplyCORSHeaders(c.Writer.Header(), c.Request)
-	c.String(http.StatusOK, page)
-}
-
-func renderUpstreamList(cfg *config.Config, requestHost string) string {
-	var sb strings.Builder
-	port := ":" + defaultPort
-	if p := netdial.ExtractPort(requestHost); p != "" {
-		if p == "443" || p == "80" {
-			port = ""
-		} else {
-			port = ":" + p
-		}
-	}
-	upstreams, _ := cfg.Snapshot()
-	entries := cfg.OrderSnapshot()
-	if len(entries) == 0 {
-		for k := range upstreams {
-			entries = append(entries, k)
-		}
-	}
-	colors := []string{"#5ce1e6", "#f0a35e", "#7c9cff", "#5ecb8e", "#e68ab8", "#9b8cff", "#5ec9e6", "#e6c45e"}
-	ci := 0
-	for _, entry := range entries {
-		uc, ok := upstreams[entry]
-		if !ok || !uc.Display {
-			continue
-		}
-		color := colors[ci%len(colors)]
-		ci++
-		mode := uc.Mode
-		if mode == "" {
-			mode = "ech"
-		}
-		desc := uc.Describe
-		if desc == "" {
-			desc = "Access " + uc.Host + " via ECH Proxy"
-		}
-		badge := "E"
-		if len(entry) > 0 {
-			badge = strings.ToUpper(entry[:1])
-		}
-		sb.WriteString(`<div class="card" data-entry="` + html.EscapeString(strings.ToLower(entry+" "+uc.Host+" "+desc)) + `"><a class="item" href="https://` + html.EscapeString(entry) + port + `/">`)
-		sb.WriteString(`<div class="badge" style="background:` + color + `">` + html.EscapeString(badge) + `</div>`)
-		sb.WriteString(`<div class="info"><div class="entry">` + html.EscapeString(entry) + `</div>`)
-		sb.WriteString(`<div class="desc">` + html.EscapeString(desc) + `</div>`)
-		sb.WriteString(`<div class="target">→ ` + html.EscapeString(uc.Host) + `</div></div>`)
-		sb.WriteString(`<div class="mode">` + html.EscapeString(mode) + `</div>`)
-		sb.WriteString(`</a></div>`)
-	}
-	return sb.String()
+	c.String(http.StatusOK, indexHTML)
 }

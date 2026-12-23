@@ -78,10 +78,3 @@ func TestQuicGoIsDirectDependency(t *testing.T) {
 		t.Fatalf("github.com/quic-go/quic-go must be a direct dependency, got %q", matches[0])
 	}
 }
-
-// TestRootBypassAssetPresent guards that the repo-root bypass.txt asset stays tracked.
-func TestRootBypassAssetPresent(t *testing.T) {
-	if _, err := os.Stat("../../bypass.txt"); err != nil {
-		t.Fatalf("repo-root bypass.txt is required: %v", err)
-	}
-}

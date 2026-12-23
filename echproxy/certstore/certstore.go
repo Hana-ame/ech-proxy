@@ -1,6 +1,5 @@
-// Package certstore 提供高内聚的 TLS 证书管理组件（供 PAC 方案、443 方案与 8443 方案按需复用）：
-//   - 本地自签 CA + 动态通配符叶子证书签发（Store，供 PAC 方案与 443 方案共享复用，存储于 <dataDir>/ca/ 下，与 certs/ 完全解耦）；
-//   - 公网真实证书加载（LoadRemoteCert，仅供 8443 门户方案使用，certs/ 路径完全与 8443 方案相关）。
+// Package certstore 提供高内聚的 TLS 证书管理组件（供 PAC 方案与 443 方案共享复用）：
+//   - 本地自签 CA + 动态通配符叶子证书签发（Store，存储于 <dataDir>/ca/ 下）。
 package certstore
 
 import (
@@ -22,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Hana-ame/ech-proxy/echproxy/config"
 	"github.com/Hana-ame/ech-proxy/echproxy/netdial"
 )
 
@@ -49,70 +47,6 @@ var multiPartPublicSuffixes = map[string]bool{
 	"com.sg": true, "com.my": true, "co.nz": true, "com.br": true,
 }
 
-// validateCertSource 校验证书/私钥来源 URL：仅允许 https://、file:// 与本地路径。
-// 明文 http:// 或其他 scheme 一律拒绝：8443 门户方案会通过该来源加载证书与私钥，
-// 明文通道可被中间人篡改并注入任意证书，等于把门户 TLS 身份交给网络攻击者。
-func validateCertSource(raw, kind string) error {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return fmt.Errorf("missing %s in config", kind)
-	}
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "http://") {
-		return fmt.Errorf("%s must not use plaintext http:// (got %q)", kind, raw)
-	}
-	if i := strings.Index(s, "://"); i >= 0 {
-		switch lower[:i] {
-		case "https", "file":
-			return nil
-		default:
-			return fmt.Errorf("%s unsupported scheme %q (only https://, file:// or a local path is allowed)", kind, lower[:i])
-		}
-	}
-	return nil
-}
-
-// LoadRemoteCert 加载 8443 方案专属的公网真实证书（远端拉取失败时可静默回退至本地 certs/l.moonchan.xyz/）。
-func LoadRemoteCert(certPath, keyPath string) (*tls.Certificate, error) {
-	if err := validateCertSource(certPath, "cert_path"); err != nil {
-		return nil, err
-	}
-	if err := validateCertSource(keyPath, "key_path"); err != nil {
-		return nil, err
-	}
-	certPEM, err := netdial.FetchBytes(certPath)
-	if err != nil {
-		certPEM = readFallback8443File("fullchain.cer")
-		if len(certPEM) == 0 {
-			return nil, fmt.Errorf("fetch certificate: %w", err)
-		}
-	}
-	keyPEM, err := netdial.FetchBytes(keyPath)
-	if err != nil {
-		keyPEM = readFallback8443File("privkey.pem")
-		if len(keyPEM) == 0 {
-			return nil, fmt.Errorf("fetch key: %w", err)
-		}
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("parse certificate key pair: %w", err)
-	}
-	return &cert, nil
-}
-
-func readFallback8443File(name string) []byte {
-	for _, cand := range []string{
-		filepath.Join("certs", "l.moonchan.xyz", name),
-		filepath.Join("..", "certs", "l.moonchan.xyz", name),
-	} {
-		if b, err := os.ReadFile(cand); err == nil && len(b) > 0 {
-			return b
-		}
-	}
-	return nil
-}
-
 type CA struct {
 	Cert     *x509.Certificate
 	Key      *rsa.PrivateKey
@@ -130,7 +64,6 @@ type Store struct {
 	mu         sync.Mutex
 	DataDir    string
 	ca         *CA
-	portalCert *tls.Certificate
 	leaf       map[string]*tls.Certificate
 	inflight   map[string]*leafGenCall
 	crlBaseURL string
@@ -141,25 +74,20 @@ type Store struct {
 	crlExpiry time.Time
 }
 
-func (st *Store) SetPortalCert(cert *tls.Certificate) {
-	if st == nil {
-		return
+func (st *Store) TLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			sni := netdial.CleanHost(hello.ServerName)
+			if st != nil && sni != "" {
+				return st.CertificateFor(sni)
+			}
+			return nil, errors.New("no TLS certificate available")
+		},
 	}
-	st.mu.Lock()
-	st.portalCert = cert
-	st.mu.Unlock()
 }
 
-func (st *Store) PortalCert() *tls.Certificate {
-	if st == nil {
-		return nil
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.portalCert
-}
-
-// SetCRLBaseURL 设置叶子证书 CRL Distribution Points 的基地址（不含 /crl 后缀）。
 // 由服务端在绑定监听端口后调用，确保生成的叶子证书携带可被客户端访问的吊销列表地址，
 // 从而避免 Windows schannel 因缺少 CRL 吊销信息而返回 CERT_TRUST_REVOCATION_STATUS_UNKNOWN。
 func (st *Store) SetCRLBaseURL(baseURL string) {
@@ -185,7 +113,6 @@ func (st *Store) Stats() (hasCA bool, caPath string, leafCount int) {
 	leafCount = len(st.leaf)
 	return
 }
-
 func DefaultDataDir() (string, error) {
 	exeDir := ""
 	if exe, err := os.Executable(); err == nil {
@@ -320,36 +247,6 @@ func (st *Store) CRL() ([]byte, error) {
 	st.mu.Unlock()
 	return crlPEM, nil
 }
-
-func (st *Store) TLSConfig(portalCert *tls.Certificate) *tls.Config {
-	if st != nil && portalCert != nil {
-		st.SetPortalCert(portalCert)
-	}
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"h2", "http/1.1"},
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			sni := netdial.CleanHost(hello.ServerName)
-			pc := portalCert
-			if st != nil && pc == nil {
-				st.mu.Lock()
-				pc = st.portalCert
-				st.mu.Unlock()
-			}
-			if (sni == "" || config.IsPortalDomain(sni)) && pc != nil {
-				return pc, nil
-			}
-			if st != nil && sni != "" {
-				return st.CertificateFor(sni)
-			}
-			if pc != nil {
-				return pc, nil
-			}
-			return nil, errors.New("no TLS certificate available")
-		},
-	}
-}
-
 func (st *Store) CertificateFor(host string) (cert *tls.Certificate, err error) {
 	host = netdial.CleanHost(host)
 	if host == "" {

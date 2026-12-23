@@ -32,62 +32,10 @@ func runToolAction(cmd CLICommand, out io.Writer) int {
 			fmt.Fprintf(out, "Already up to date (%s).\n", upd.AssetName())
 		}
 		return 0
-	case "check":
-		src := cmd.ConfigURL
-		if src == "" {
-			src = echproxy.DefaultUpstreamConfigURL
-		}
-		buf, err := echproxy.FetchBytes(src)
-		if err != nil {
-			fmt.Fprintf(out, "ERROR: cannot load config %q: %v\n", src, err)
-			return 2
-		}
-		issues, err := echproxy.ValidateConfig(buf)
-		if err != nil {
-			fmt.Fprintf(out, "ERROR: invalid JSON in %q: %v\n", src, err)
-			return 1
-		}
-		cfg, _ := echproxy.ParseConfig(buf)
-		entryCount := 0
-		if cfg != nil {
-			entryCount = len(cfg.Upstreams)
-		}
-		fmt.Fprintf(out, "Config: %s\nEntries: %d\n%s\n", src, entryCount, echproxy.FormatConfigIssues(issues))
-		if echproxy.ConfigHasErrors(issues) {
-			return 1
-		}
-		return 0
 	case "probe":
 		return runTransportProbe(cmd, out)
 	case "diag":
 		return runDiag(cmd, out)
-	case "hosts-print":
-		cfg, _ := echproxy.LoadConfig(cmd.ConfigURL)
-		fmt.Fprint(out, echproxy.GenerateHostsBlock(cfg, "127.0.0.1"))
-		return 0
-	case "hosts-apply":
-		cfg, _ := echproxy.LoadConfig(cmd.ConfigURL)
-		targetPath := cmd.HostsFile
-		if targetPath == "" {
-			targetPath = echproxy.DefaultSystemHostsPath()
-		}
-		if err := echproxy.ApplyHostsBlock(targetPath, "127.0.0.1", cfg); err != nil {
-			fmt.Fprintf(out, "ERROR: failed to update %s: %v\n", targetPath, err)
-			return 1
-		}
-		fmt.Fprintf(out, "Successfully updated managed hosts block in %s\n", targetPath)
-		return 0
-	case "hosts-clean":
-		targetPath := cmd.HostsFile
-		if targetPath == "" {
-			targetPath = echproxy.DefaultSystemHostsPath()
-		}
-		if err := echproxy.RemoveHostsBlock(targetPath); err != nil {
-			fmt.Fprintf(out, "ERROR: failed to clean %s: %v\n", targetPath, err)
-			return 1
-		}
-		fmt.Fprintf(out, "Successfully removed ech-proxy managed block from %s\n", targetPath)
-		return 0
 	case "ca-status", "ca-export", "ca-install", "ca-uninstall":
 		dataDir := cmd.DataDir
 		if dataDir == "" {
@@ -131,17 +79,7 @@ func runToolAction(cmd CLICommand, out io.Writer) int {
 		return 0
 	case "pac":
 		var wl []string
-		src := echproxy.ResolveWhitelistSource(echproxy.WhitelistSourceOptions{
-			ExplicitURL:  strings.TrimSpace(cmd.WhitelistURL),
-			ExplicitPath: strings.TrimSpace(cmd.PACFile),
-			DataDir:      resolveDataDir(cmd),
-			DisableLocal: cmd.NoLocalPAC,
-		})
-		// 这些是 PAC 脚本的前置注释，必须是 JS 行注释 //：PAC 内容最终被浏览器当
-		// JavaScript 解析，用 # 会直接抛语法错误（整份 PAC 失效）。
-		for _, w := range src.Warnings {
-			fmt.Fprintf(out, "// warning: %s\n", w)
-		}
+		src := echproxy.ResolveWhitelistSource(echproxy.WhitelistSourceOptions{ExplicitURL: strings.TrimSpace(cmd.WhitelistURL)})
 		fmt.Fprintf(out, "// whitelist source: %s (%s)\n", src.URL, src.Kind)
 		if raw, err := echproxy.FetchBytes(src.URL); err == nil {
 			wl, _ = echproxy.ParseDomainList(raw)
@@ -149,15 +87,7 @@ func runToolAction(cmd CLICommand, out io.Writer) int {
 			fmt.Fprintf(out, "// warning: fetch whitelist failed: %v\n", err)
 		}
 		var bp []string
-		bypassSrc := echproxy.ResolveBypassSource(echproxy.WhitelistSourceOptions{
-			ExplicitURL:  strings.TrimSpace(cmd.BypassURL),
-			ExplicitPath: strings.TrimSpace(cmd.BypassFile),
-			DataDir:      resolveDataDir(cmd),
-			DisableLocal: cmd.NoLocalBypass,
-		})
-		for _, w := range bypassSrc.Warnings {
-			fmt.Fprintf(out, "// warning: %s\n", w)
-		}
+		bypassSrc := echproxy.ResolveBypassSource(echproxy.WhitelistSourceOptions{ExplicitURL: strings.TrimSpace(cmd.BypassURL)})
 		fmt.Fprintf(out, "// bypass source: %s (%s)\n", bypassSrc.URL, bypassSrc.Kind)
 		if raw, err := echproxy.FetchBytes(bypassSrc.URL); err == nil {
 			bp, _ = echproxy.ParseDomainList(raw)

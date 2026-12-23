@@ -10,16 +10,14 @@ import (
 )
 
 type (
-	Config          = config.Config
-	UpstreamConfig  = config.UpstreamConfig
-	UpstreamMap     = config.UpstreamMap
-	WildcardRule    = config.WildcardRule
-	ValidationIssue = config.ValidationIssue
-	CertStore       = certstore.Store
-	AdScriptManager = rewrite.AdScriptManager
-	AdScriptOptions = rewrite.AdScriptOptions
-	BlocklistRules  = rewrite.BlocklistRules
-	// WhitelistSourceOptions / WhitelistSource 是「本地 pac.txt 优先」的来源解析类型。
+	Config                 = config.Config
+	UpstreamConfig         = config.UpstreamConfig
+	UpstreamMap            = config.UpstreamMap
+	WildcardRule           = config.WildcardRule
+	CertStore              = certstore.Store
+	AdScriptManager        = rewrite.AdScriptManager
+	AdScriptOptions        = rewrite.AdScriptOptions
+	BlocklistRules         = rewrite.BlocklistRules
 	WhitelistSourceOptions = rewrite.WhitelistSourceOptions
 	WhitelistSource        = rewrite.WhitelistSource
 	Logger                 = logger.Manager
@@ -28,14 +26,6 @@ type (
 
 var (
 	ParseConfig               = config.Parse
-	LoadConfig                = config.Load
-	ValidateConfig            = config.Validate
-	FormatConfigIssues        = config.FormatIssues
-	ConfigHasErrors           = config.HasErrors
-	GenerateHostsBlock        = config.GenerateHostsBlock
-	ApplyHostsBlock           = config.ApplyHostsBlock
-	RemoveHostsBlock          = config.RemoveHostsBlock
-	DefaultSystemHostsPath    = config.DefaultSystemHostsPath
 	GeneratePAC               = config.GeneratePAC
 	GeneratePACWithRules      = config.GeneratePACWithRules
 	GeneratePACWithAllRules   = config.GeneratePACWithAllRules
@@ -52,7 +42,6 @@ var (
 	NewCertStore              = certstore.NewStore
 	DefaultDataDir            = certstore.DefaultDataDir
 	MatchWildcardForTest      = config.MatchWildcard
-	DefaultUpstreamConfigURL  = config.DefaultConfigURL
 
 	NewAdScriptManager      = rewrite.NewAdScriptManager
 	ParseDomainList         = rewrite.ParseDomainList
@@ -74,13 +63,7 @@ var (
 	DefaultDirectBypassDomains      = rewrite.DefaultDirectBypassDomains
 	MergeWithDefaultSensitiveBypass = rewrite.MergeWithDefaultSensitiveBypass
 	MergeWithForeignSensitiveBypass = rewrite.MergeWithForeignSensitiveBypass
-	DefaultLocalWhitelistCandidates = rewrite.DefaultLocalWhitelistCandidates
-	DefaultLocalBypassCandidates    = rewrite.DefaultLocalBypassCandidates
-	IsLocalWhitelistSource          = rewrite.IsLocalWhitelistSource
-	LocalWhitelistFileName          = rewrite.LocalWhitelistFileName
-	LocalBypassFileName             = rewrite.LocalBypassFileName
 	WhitelistKindExplicit           = rewrite.WhitelistKindExplicit
-	WhitelistKindLocal              = rewrite.WhitelistKindLocal
 	WhitelistKindRemote             = rewrite.WhitelistKindRemote
 	DefaultPrimaryDoHURL            = cloudflare_ech.DefaultPrimaryDoHURL
 	DefaultSecondaryDoHURL          = cloudflare_ech.DefaultSecondaryDoHURL

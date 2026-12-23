@@ -114,13 +114,7 @@ func main() {
 	// 不打印出来用户无从判断到底用了本地还是在线，排查时只能猜。
 	if srv.AdScript != nil {
 		log.Printf("[PAC] whitelist source: %s (kind=%s)", srv.AdScript.WhitelistURL(), srv.AdScript.WhitelistSourceKind())
-		if p := srv.AdScript.WhitelistLocalPath(); p != "" {
-			log.Printf("[PAC] local pac.txt in use: %s (%d domains)", p, len(srv.AdScript.Whitelist()))
-		}
 		log.Printf("[PAC] bypass source: %s (kind=%s, %d domains)", srv.AdScript.BypassURL(), srv.AdScript.BypassSourceKind(), len(srv.AdScript.BypassList()))
-		if bp := srv.AdScript.BypassLocalPath(); bp != "" {
-			log.Printf("[PAC] local bypass.txt in use: %s (%d domains)", bp, len(srv.AdScript.BypassList()))
-		}
 	}
 
 	actualListenAddr := fmt.Sprintf("127.0.0.1:%d", srv.Port)
@@ -128,7 +122,7 @@ func main() {
 	if cmd.HTTPMode {
 		scheme = "http"
 	}
-	portalURL := fmt.Sprintf("%s://l.moonchan.xyz:%d", scheme, srv.Port)
+	panelURL := scheme + "://" + actualListenAddr
 	caPath := ""
 	if srv.CertStore != nil {
 		caPath = srv.CertStore.CAPath()
@@ -237,7 +231,7 @@ func main() {
 		defer sysProxyMgr.CleanupOnExit()
 
 		updater = NewUpdater(UpdaterOptions{})
-		if !cmd.NoAutoUpdate && !cmd.PortalMode {
+		if !cmd.NoAutoUpdate {
 			updater.StartAutoCheck(ctx)
 		}
 		defer func() {
@@ -255,7 +249,7 @@ func main() {
 
 	var stopTray = func() {}
 	if cmd.EnableTray && !cmd.LocalProxy {
-		trayCtrl := NewTrayController(actualListenAddr, portalURL, caPath, sysProxyMgr, nil, func() {
+		trayCtrl := NewTrayController(actualListenAddr, panelURL, caPath, sysProxyMgr, nil, func() {
 			stop()
 		})
 		trayCtrl.AdScript = srv.AdScript
@@ -283,10 +277,6 @@ func main() {
 		}
 	}
 	defer stopTray()
-
-	if cmd.PortalMode && !cmd.NoBrowser && !cmd.LocalProxy {
-		echproxy.SafeGo("OpenBrowser", func() { openBrowser(portalURL) })
-	}
 
 	select {
 	case <-ctx.Done():

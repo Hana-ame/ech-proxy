@@ -66,7 +66,7 @@ func TestParseCLIArgsSubcommandsFlagsAndSysProxyDefaults(t *testing.T) {
 	//    注意：-all 全代理模式自 7d7c248「subAll 默认改为 true」起默认开启，
 	//    因此这里默认期望 AllMode 为 true；原先的 !AllMode 断言已过期。
 	c1, err := parseCLIArgs("ech-proxy", nil, noEnv)
-	if err != nil || c1.Action != "run" || c1.Mode != "smart" || !c1.AllMode || c1.PortalMode || c1.IPMode != "v4" || c1.Addr != "127.0.0.1:8443" || c1.LocalProxy {
+	if err != nil || c1.Action != "run" || c1.Mode != "smart" || !c1.AllMode || c1.IPMode != "v4" || c1.Addr != "127.0.0.1:8443" || c1.LocalProxy {
 		t.Errorf("default parseCLIArgs = %+v, %v", c1, err)
 	}
 	if c1.SysProxy != SysProxyPAC || !c1.EnableTray || c1.HideConsole || c1.SkipAdScript || c1.SkipAdBlock {
@@ -112,20 +112,11 @@ func TestParseCLIArgsSubcommandsFlagsAndSysProxyDefaults(t *testing.T) {
 
 	// 4. .*.443.exe 只和 listen 443 有关：只开启 443 方案，不回退到 8443（FallbackAddr=""），不改系统代理，不运行托盘/更新器/CONNECT
 	c2, err := parseCLIArgs("ech-proxy.443.exe", nil, noEnv)
-	if err != nil || !c2.LocalProxy || c2.PortalMode || c2.Addr != "127.0.0.1:443" || c2.FallbackAddr != "" || c2.SysProxy != SysProxyOff || c2.EnableTray || !c2.NoAutoUpdate || c2.AllowConnect {
+	if err != nil || !c2.LocalProxy || c2.Addr != "127.0.0.1:443" || c2.FallbackAddr != "" || c2.SysProxy != SysProxyOff || c2.EnableTray || !c2.NoAutoUpdate || c2.AllowConnect {
 		t.Errorf(".443.exe parseCLIArgs = %+v, %v (expected strict listen-443-only isolation)", c2, err)
 	}
 	if _, err := parseCLIArgs("ech-proxy.443.exe", []string{"-addr", "127.0.0.1:8443"}, noEnv); err == nil {
 		t.Error("expected error when .443.exe is given a non-443 listen address")
-	}
-
-	// 4b. .8443.exe 自动进入 8443 门户方案（PortalMode=true, SysProxy=SysProxyOff）；非 .8443.exe 禁止显式开启 portal 子命令
-	c8443, err := parseCLIArgs("ech-proxy.8443.exe", nil, noEnv)
-	if err != nil || !c8443.PortalMode || c8443.LocalProxy || c8443.Mode != "portal" || c8443.SysProxy != SysProxyOff {
-		t.Errorf(".8443.exe parseCLIArgs = %+v, %v", c8443, err)
-	}
-	if _, err := parseCLIArgs("ech-proxy.exe", []string{"portal"}, noEnv); err == nil {
-		t.Error("expected error when non-.8443.exe requests portal subcommand")
 	}
 
 	// 5. 子命令 ca install / ca uninstall / update / logs
@@ -518,24 +509,6 @@ func TestRunToolActionsCheckHostsCAAndLogs(t *testing.T) {
 	}
 
 	out.Reset()
-	code = runToolAction(CLICommand{
-		Action:    "check",
-		ConfigURL: "../certs/l.moonchan.xyz/upstream.json",
-	}, &out)
-	if code != 0 || !strings.Contains(out.String(), "OK: no issues found") {
-		t.Errorf("check valid config returned code=%d, out=%q", code, out.String())
-	}
-
-	out.Reset()
-	code = runToolAction(CLICommand{
-		Action:    "check",
-		ConfigURL: filepath.Join(t.TempDir(), "nonexistent.json"),
-	}, &out)
-	if code != 2 {
-		t.Errorf("check nonexistent file returned code=%d, want 2", code)
-	}
-
-	out.Reset()
 	dir := t.TempDir()
 	exportFile := filepath.Join(dir, "exported-ca.crt")
 	code = runToolAction(CLICommand{
@@ -594,60 +567,6 @@ func TestDanglingModeFlagAndShortIPFlagCompatibility(t *testing.T) {
 	cmd6, err := parseCLIArgs("ech-proxy.exe", []string{"-mode", "-ip", "6"}, noEnv)
 	if err != nil || cmd6.IPMode != "v6" || cmd6.Mode != "smart" {
 		t.Errorf("parseCLIArgs(ech-proxy.exe -mode -ip 6) = %+v, %v", cmd6, err)
-	}
-}
-
-// TestLocalPACFileFlagAndDiag 验证：
-// 1. -pac-file / -no-local-pac 能被 CLI 正确解析并落到 CLICommand（否则功能在 Windows 上根本接不上）；
-// 2. diag -test pac 使用与运行时同一条来源解析（本地 pac.txt 存在即用本地），并把来源类别打印出来。
-func TestLocalPACFileFlagAndDiag(t *testing.T) {
-	noEnv := func(string) string { return "" }
-
-	localPAC := filepath.Join(t.TempDir(), "pac.txt")
-	if err := os.WriteFile(localPAC, []byte("local-diag-site.example.com\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cmd, err := parseCLIArgs("ech-proxy.exe", []string{"-pac-file", localPAC, "-no-local-pac"}, noEnv)
-	if err != nil {
-		t.Fatalf("parseCLIArgs(-pac-file ...) failed: %v", err)
-	}
-	if cmd.PACFile != localPAC || !cmd.NoLocalPAC {
-		t.Fatalf("-pac-file/-no-local-pac not parsed: %+v", cmd)
-	}
-
-	// -no-local-pac 生效：即使 -pac-file 指向真实文件，diag 也必须报在线来源。
-	var out bytes.Buffer
-	if code := runDiag(CLICommand{
-		DiagTest:   "pac",
-		ProbeHost:  "local-diag-site.example.com",
-		PACFile:    localPAC,
-		NoLocalPAC: true,
-	}, &out); code != 0 {
-		t.Fatalf("diag pac with -no-local-pac returned %d, out=%q", code, out.String())
-	}
-	if !strings.Contains(out.String(), "kind=remote") {
-		t.Fatalf("-no-local-pac should force remote source, out=%q", out.String())
-	}
-
-	// 默认（未禁用）：本地 pac.txt 命中，且域名判为会被 PAC 送进代理。
-	out.Reset()
-	if code := runDiag(CLICommand{
-		DiagTest:  "pac",
-		ProbeHost: "local-diag-site.example.com",
-		PACFile:   localPAC,
-	}, &out); code != 0 {
-		t.Fatalf("diag pac with local file returned %d, out=%q", code, out.String())
-	}
-	got := out.String()
-	if !strings.Contains(got, "kind=local-pac") {
-		t.Fatalf("diag pac should report local-pac source, out=%q", got)
-	}
-	if !strings.Contains(got, localPAC) {
-		t.Fatalf("diag pac should print local pac.txt path, out=%q", got)
-	}
-	if !strings.Contains(got, "白名单条目: 1") || !strings.Contains(got, "命中白名单条目") {
-		t.Fatalf("diag pac should hit local domain, out=%q", got)
 	}
 }
 

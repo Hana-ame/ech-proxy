@@ -34,7 +34,6 @@ var diagTests = []struct {
 	{"transport", "逐通道 HTTP：direct/fragment/sni-front/sni-none/ech-cf/ech-self/auto 各打一次（等价于 probe）"},
 	{"cookie", "原域名模式 Set-Cookie 透传：检查 Domain 是否被改写成请求 host"},
 	{"fallback", "只测上游兜底代理（-fallback）能否打通"},
-	{"config", "拉取/校验上游配置，并打印目标域名命中的 upstream 条目"},
 	{"pac", "目标域名在 PAC 白名单里是否命中"},
 }
 
@@ -88,14 +87,14 @@ func runDiag(cmd CLICommand, out io.Writer) int {
 	}
 	timeout := diagTimeout(cmd)
 
-	if test != "config" && host == "" {
-		fmt.Fprintln(out, "ERROR: 该测试需要 -host <域名>（-config 除外）")
+	if host == "" {
+		fmt.Fprintln(out, "ERROR: 该测试需要 -host <域名>")
 		fmt.Fprint(out, diagUsageText())
 		return 2
 	}
 
 	// config / pac 只依赖本地配置，不需要 DoH 初始化
-	if test != "config" && test != "pac" {
+	if test != "pac" {
 		if err := echproxy.InitECH(cmd.BootstrapIP, ipMode); err != nil {
 			fmt.Fprintf(out, "WARNING: InitECH failed (%v) — 继续，但 DoH 解析可能退化\n", err)
 		}
@@ -116,8 +115,6 @@ func runDiag(cmd CLICommand, out io.Writer) int {
 		return diagCookie(out, cmd, host, ipMode, timeout)
 	case "fallback":
 		return diagFallback(out, cmd, host, timeout)
-	case "config":
-		return diagConfig(out, cmd, host)
 	case "pac":
 		return diagPAC(out, cmd, host)
 	case "all":
@@ -499,45 +496,6 @@ func diagFallback(out io.Writer, cmd CLICommand, host string, timeout time.Durat
 	return 0
 }
 
-func diagConfig(out io.Writer, cmd CLICommand, host string) int {
-	src := cmd.ConfigURL
-	if src == "" {
-		src = echproxy.DefaultUpstreamConfigURL
-	}
-	fmt.Fprintf(out, "== config: 上游配置 %s ==\n", src)
-	buf, err := echproxy.FetchBytes(src)
-	if err != nil {
-		fmt.Fprintf(out, "   FAIL 拉取失败: %v\n", err)
-		return 1
-	}
-	fmt.Fprintf(out, "   OK %d 字节\n", len(buf))
-	issues, err := echproxy.ValidateConfig(buf)
-	if err != nil {
-		fmt.Fprintf(out, "   FAIL JSON 非法: %v\n", err)
-		return 1
-	}
-	cfg, _ := echproxy.ParseConfig(buf)
-	if cfg == nil {
-		fmt.Fprintln(out, "   FAIL 配置解析为空")
-		return 1
-	}
-	upstreams, blocked := cfg.Snapshot()
-	fmt.Fprintf(out, "   upstream 条目: %d，blocked: %d\n", len(upstreams), len(blocked))
-	fmt.Fprintf(out, "   校验: %s\n", strings.TrimSpace(echproxy.FormatConfigIssues(issues)))
-	if host == "" {
-		return 0
-	}
-	uc, ok := echconfig.Resolve(upstreams, host)
-	if !ok {
-		fmt.Fprintf(out, "   %s 未命中任何 upstream（会被 502 no upstream）\n", host)
-		return 1
-	}
-	fmt.Fprintf(out, "   %s 命中: entry=%s mode=%s ipmode=%s sni=%s wildcard=%v\n",
-		host, uc.Host, uc.Mode, uc.IPMode, uc.SNIServerName, uc.Wildcard != nil)
-	fmt.Fprintf(out, "   原域名模式=%v\n", echconfig.IsOriginalDomainMode(host))
-	return 0
-}
-
 // diagPAC 判断目标域名会不会被 PAC 送进代理。
 //
 // 注意 GeneratePACWithFallback 的第一个参数是 `_`（cfg 被丢弃），白名单只来自 extraWhitelist，
@@ -545,12 +503,7 @@ func diagConfig(out io.Writer, cmd CLICommand, host string) int {
 func diagPAC(out io.Writer, cmd CLICommand, host string) int {
 	// 与运行时同一条解析路径：本地 pac.txt 存在则默认用它（否则用户放下的本地文件
 	// 在 diag 里永远不生效，会给出与实际代理行为相反的结论）。
-	resolved := echproxy.ResolveWhitelistSource(echproxy.WhitelistSourceOptions{
-		ExplicitURL:  strings.TrimSpace(cmd.WhitelistURL),
-		ExplicitPath: strings.TrimSpace(cmd.PACFile),
-		DataDir:      resolveDataDir(cmd),
-		DisableLocal: cmd.NoLocalPAC,
-	})
+	resolved := echproxy.ResolveWhitelistSource(echproxy.WhitelistSourceOptions{ExplicitURL: strings.TrimSpace(cmd.WhitelistURL)})
 	src := resolved.URL
 	fmt.Fprintf(out, "== pac: %s 是否会被 PAC 送进代理 ==\n", host)
 	fmt.Fprintf(out, "   白名单源: %s (kind=%s)\n", src, resolved.Kind)

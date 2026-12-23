@@ -99,7 +99,6 @@ type ConnectOptions struct {
 	Auth                *AuthConfig
 	Limiter             *TunnelLimiter
 	CertStore           *certstore.Store
-	PortalCert          *tls.Certificate
 	Config              *config.Config
 	AdScript            *rewrite.AdScriptManager
 	HTTPHandler         http.Handler
@@ -278,7 +277,7 @@ func serveMITMConnect(clientConn net.Conn, clientBuf *bufio.ReadWriter, targetHo
 		return
 	}
 
-	baseTLS := opts.CertStore.TLSConfig(opts.PortalCert)
+	baseTLS := opts.CertStore.TLSConfig()
 	tlsCfg := baseTLS.Clone()
 	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if hello.ServerName == "" {

@@ -72,6 +72,7 @@ func main() {
 		echproxy.SetFallbackProxy(fb)
 		log.Printf("[fallback] upstream proxy configured explicitly: %s (fallback=%s)", fb, echproxy.GetFallbackProxy())
 	}
+	echproxy.SetECHHTTP3(cmd.ECHHTTP3)
 
 	if code := runToolAction(cmd, os.Stdout); code >= 0 {
 		os.Exit(code)
@@ -95,7 +96,6 @@ func main() {
 	}
 
 	echproxy.Debug = cmd.Verbose
-	echproxy.SetECHHTTP3(cmd.ECHHTTP3)
 
 	var srvErr error
 	srv, srvErr = echproxy.NewServer(serverOptionsFromCLI(cmd, logMgr))

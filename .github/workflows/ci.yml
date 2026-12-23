@@ -470,6 +470,11 @@ jobs:
         KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         VERSION_NAME: ${{ github.ref_name }}
       run: |
+        # workflow_dispatch on a branch yields ref_name like feat/foo; slashes
+        # would turn outputFileName into nested paths so the release-dir glob
+        # below would miss the APKs. Sanitize before Gradle reads it.
+        VERSION_NAME="$(printf '%s' "${VERSION_NAME}" | tr '/' '-')"
+        export VERSION_NAME
         cd android
         ./gradlew assembleRelease --no-daemon
         mkdir -p app/build/outputs/apk/release

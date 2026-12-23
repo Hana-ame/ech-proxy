@@ -291,8 +291,8 @@ jobs:
           echo '- `libech.h`'
           echo "## Android APKs"
           echo "Two versions of the Android APK are provided in this release:"
-          echo '- **Standard (`ech-proxy-android-<version>.apk`)**: Background-safe with Foreground Service & WakeLock (exempt from Android 11+ Cached Apps Freezer and Doze mode).'
-          echo '- **Lite / No-Perm (`ech-proxy-android-lite-<version>.apk`)**: Zero runtime permissions required, no notifications or background service.'
+          echo '- **VPN Global / Standard (`ech-proxy-android-<version>.apk`)**: Built-in `VpnService` system proxy mode + Foreground Service & WakeLock (no Root, no CA certificate required; routes via local no-MITM TLS Fragment HTTP/SOCKS5 core).'
+          echo '- **Pure Local Proxy / Lite (`ech-proxy-android-lite-<version>.apk`)**: Zero VPN or runtime permissions; runs local HTTP + SOCKS5 mixed proxy (`127.0.0.1:<port>`) with no-MITM TLS ClientHello Fragmentation for per-app or Wi-Fi proxy setup.'
         } > release_body.md
 
         # Wait up to 5 minutes for GoReleaser (goreleaser.yml) to create and publish the release first.

@@ -87,10 +87,12 @@ android {
         standard {
             dimension "tier"
             buildConfigField "boolean", "ENABLE_FOREGROUND_SERVICE", "true"
+            buildConfigField "boolean", "ENABLE_VPN_SERVICE", "true"
         }
         lite {
             dimension "tier"
             buildConfigField "boolean", "ENABLE_FOREGROUND_SERVICE", "false"
+            buildConfigField "boolean", "ENABLE_VPN_SERVICE", "false"
         }
     }
 

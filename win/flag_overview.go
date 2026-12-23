@@ -20,8 +20,8 @@ func FlagOverviewText() string {
                         命中 bypass.txt 的域名跳过 ech-proxy，直接走上游全局代理（-fallback）
 
   诊断子命令（一次性真实请求，不启动监听、不改系统代理与 hosts）:
-    probe -host <域名>   逐通道诊断：direct / fragment / sni-front / sni-none / ech-cf / ech-self 各打一次并打印状态码与错误
-      -transport <通道>  只测指定通道（direct|fragment|sni-front|sni-none|ech-cf|ech-self|auto）
+    probe -host <域名>   逐通道诊断：direct / fragment / sni-front / sni-none / ech-cf / ech-self / quic 各打一次并打印状态码与错误
+      -transport <通道>  只测指定通道（direct|fragment|sni-front|sni-none|ech-cf|ech-self|quic|auto）
       -path <路径>       请求路径（默认 /）
       -timeout <时长>    单通道超时（默认 20s）
       例：ech-proxy probe -host steamcommunity.com -ip 4

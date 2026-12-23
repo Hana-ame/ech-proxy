@@ -549,17 +549,17 @@ func raceModes(req *http.Request, modes []string, normIPMode string, host string
 }
 
 // AllTransportModes 是智能路由必须穷尽的全部本地传输通道：
-// direct / fragment，以及 4 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
-var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "sni-none", "sni-front"}
+// direct / fragment，以及 5 个互相平行的独立方案 ech-self（目标自带 ECH）/ ech-cf（Cloudflare 隧道）/ quic（HTTP/3 ECH）/ sni-none（空 SNI）/ sni-front（默认伪装 SNI）。
+var AllTransportModes = []string{"direct", "fragment", "ech-self", "ech-cf", "quic", "sni-none", "sni-front"}
 
 // probeModeStages 是 auto 探测的分阶段竞速顺序：同一阶段内全部并行竞速，阶段之间按
 // probeStageStagger 阶梯启动。SNI 两通道最先发（不带 0xfe0d），随后 direct / fragment
-// 一起竞速，带 ECH（0xfe0d）的 ech-cf / ech-self 单独放到最后阶段，避免其触发的 RST
-// 连坐把前面本可成功的通道一起打成全挂（详见 probeAllModes 注释）。
+// 一起竞速，带 ECH（0xfe0d）的 ech-cf / ech-self 与 quic 单独放到最后阶段并行竞速，
+// 避免其触发的 RST 连坐把前面本可成功的通道一起打成全挂（详见 probeAllModes 注释）。
 var probeModeStages = [][]string{
 	{"sni-front", "sni-none"},
 	{"direct", "fragment"},
-	{"ech-cf", "ech-self"},
+	{"ech-cf", "ech-self", "quic"},
 }
 
 // ErrDNSResolveFailed 表示通道在 DoH/DNS 解析阶段即已失败，根本未进入 TCP/TLS 拨号。
@@ -641,6 +641,7 @@ var (
 	fragmentDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return FragmentDo(req, ipMode) }
 	echSelfDoFn  = func(req *http.Request, ipMode string) (*http.Response, error) { return ECHSelfDo(req, ipMode) }
 	echDoFn      = func(req *http.Request, ipMode string) (*http.Response, error) { return Do(req, ipMode) }
+	quicDoFn     = func(req *http.Request, ipMode string) (*http.Response, error) { return QUICDo(req, ipMode) }
 	sniNoneDoFn  = func(req *http.Request, ipMode string) (*http.Response, error) { return SNINoneDo(req, ipMode) }
 	sniFrontDoFn = func(req *http.Request, ipMode string) (*http.Response, error) { return SNIFrontDo(req, ipMode) }
 )
@@ -671,7 +672,7 @@ func buildAllModesError(host string, modeErrs map[string]error) *AllModesFailedE
 //
 //	阶段1: sni-front + sni-none（并行竞速，最先启动）
 //	阶段2: direct + fragment（并行竞速）
-//	阶段3: ech-cf + ech-self（带 ECH 的通道，并行竞速且单独放到最后）
+//	阶段3: ech-cf + ech-self + quic（带 ECH 的 TCP/QUIC 通道，并行竞速且单独放到最后）
 //
 // 为什么带 ECH 的通道必须单独放最后：实测当前网络对任何携带 TLS ECH 扩展（0xfe0d）
 // 的 ClientHello 会立即回 RST，并在同一目标 IP:port 上存在短暂连坐窗口。若 ech-* 与

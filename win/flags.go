@@ -227,7 +227,7 @@ func parseCLIArgs(progName string, args []string, getenv func(string) string) (C
 	probeHost := fs.String("host", getenv("ECH_PROXY_PROBE_HOST"), "probe: 目标域名")
 	// 注意：不能用全局 -mode。全局 -mode 只接受运行方案（smart/local/portal/http），
 	// 传 transport 名会被 parseCLIArgs 判为 unknown -mode 而直接报错退出。
-	probeMode := fs.String("transport", getenv("ECH_PROXY_PROBE_TRANSPORT"), "probe: 只测指定通道 (direct|fragment|sni-front|sni-none|ech-cf|ech-self|auto)")
+	probeMode := fs.String("transport", getenv("ECH_PROXY_PROBE_TRANSPORT"), "probe: 只测指定通道 (direct|fragment|sni-front|sni-none|ech-cf|ech-self|quic|auto)")
 	probePath := fs.String("path", getenv("ECH_PROXY_PROBE_PATH"), "probe: 请求路径")
 	probeTimeout := fs.Duration("timeout", 20*time.Second, "probe: 单模式超时")
 	diagTest := fs.String("test", getenv("ECH_PROXY_DIAG_TEST"), "diag: 要单独测试的功能 (dns|tcp|tls|http|transport|cookie|fallback|config|pac|all)")

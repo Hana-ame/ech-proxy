@@ -504,6 +504,7 @@ func stubTransportModeFns(
 	origFrag := fragmentDoFn
 	origECHSelf := echSelfDoFn
 	origECH := echDoFn
+	origQUIC := quicDoFn
 	origSNINone := sniNoneDoFn
 	origSNI := sniFrontDoFn
 
@@ -524,6 +525,9 @@ func stubTransportModeFns(
 		echSelfDoFn = func(req *http.Request, ipMode string) (*http.Response, error) {
 			return nil, errors.New("ech-self failed")
 		}
+		quicDoFn = func(req *http.Request, ipMode string) (*http.Response, error) {
+			return nil, errors.New("quic failed")
+		}
 		echDoFn = ech
 	}
 	t.Cleanup(func() {
@@ -532,6 +536,7 @@ func stubTransportModeFns(
 		fragmentDoFn = origFrag
 		echSelfDoFn = origECHSelf
 		echDoFn = origECH
+		quicDoFn = origQUIC
 		sniNoneDoFn = origSNINone
 		sniFrontDoFn = origSNI
 	})
@@ -572,6 +577,7 @@ func TestRoundTripExhaustsAllFourModesBeforeAllModesFailedError(t *testing.T) {
 		recordFail("ech-cf"),
 	)
 	echSelfDoFn = recordFail("ech-self")
+	quicDoFn = recordFail("quic")
 	sniNoneDoFn = recordFail("sni-none")
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+host+"/test", nil)
@@ -628,6 +634,7 @@ func TestRoundTripProbeStagesOrder(t *testing.T) {
 	)
 	sniNoneDoFn = record("sni-none", errors.New("sni-none failed"))
 	echSelfDoFn = record("ech-self", errors.New("ech-self failed"))
+	quicDoFn = record("quic", errors.New("quic failed"))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -655,7 +662,7 @@ func TestRoundTripProbeStagesOrder(t *testing.T) {
 			return 1
 		case "direct", "fragment":
 			return 2
-		case "ech-cf", "ech-self":
+		case "ech-cf", "ech-self", "quic":
 			return 3
 		}
 		return 0

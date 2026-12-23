@@ -811,6 +811,7 @@ func TestDirectFailureFallsBackToUpstreamProxy(t *testing.T) {
 				"sni-none":  baseErr,
 				"ech-cf":    baseErr,
 				"ech-self":  baseErr,
+				"quic":      baseErr,
 			},
 		}
 	}

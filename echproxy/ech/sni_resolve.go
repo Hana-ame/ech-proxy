@@ -43,6 +43,9 @@ func RoundTrip(req *http.Request, mode, ipMode string) (*http.Response, error) {
 	if trimmedMode == "ech-self" {
 		return echSelfDoFn(req, normIPMode)
 	}
+	if trimmedMode == "quic" || trimmedMode == "h3" || trimmedMode == "ech-h3" {
+		return quicDoFn(req, normIPMode)
+	}
 
 	host := extractRequestHost(req)
 	alreadyFailed := make(map[string]error, len(AllTransportModes))
@@ -180,6 +183,8 @@ func modeHandler(mode string) func(*http.Request, string) (*http.Response, error
 		return sniNoneDoFn
 	case "ech-self":
 		return echSelfDoFn
+	case "quic", "h3", "ech-h3":
+		return quicDoFn
 	case "fragment", "bypass", "gfw":
 		return fragmentDoFn
 	case "direct":
